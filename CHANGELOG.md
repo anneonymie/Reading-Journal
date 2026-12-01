@@ -3,10 +3,37 @@ Updates to the Reading Journal app. The current app version appears at the botto
 
 ## Unreleased
 
+## 0.7.0 (2026-11-30)
+
+- Database upgrade: level 8
+
+### Colors
+- Light mode: the pink used for buttons and links is slightly brighter, closer to the notebook logo.
+- The red used for deleting and content warnings is closer to orange, so it's easier to tell apart from the pink. In dark mode it is also stronger, and text on red buttons is dark instead of white.
+- Journal: `code` has a lighter background with a thin border, so it stands out from the text around it.
+
+### Appearance/behavior
+- Journal: the date box shows seconds, so entries from the same minute can be put in order. The year is limited to 4 digits.
+- Add/Edit Work: pressing Enter in a creator, alternate title, publisher or source link moves to the next box, adding one if needed, instead of saving the page. Ctrl + Enter saves the page.
+- Add/Edit Work: I'm lazy, so now pasting several lines into a creator, alternate title, publisher or source link fills one box per line, up to 10.
+- Edit Tag: the boxes for new aliases are narrower, and work like those on Add/Edit Work for Enter (new alias), Ctrl + Enter (save changes) and pasting several lines (hurrah).
+- Edit Tag: removing an alias that works are tagged with asks what should happen to them: keep just the main tag, make the alias a child tag of its own, or remove the tag from them.
+- Edit Tag: each alias has a Show on works tick box. Unticked, works tagged by it show just the tag, like "Non-Consent" instead of "NonCon (Non-Consent)". The library can still find them by the alias, and ticking it again brings it back. Aliases start ticked.
+- Edit Tag: Changed "Inside" to "Parent tag", and changed the dropdown to have the same appearance as the Tags box on a work's page.
+- Edit Tag: the content warning tick box now says "Make this tag a Content Warning".
+- Tags page: each category has a drag handle next to its name, to show that categories can be dragged into a new order.
+- Tag: the list of works is now headed "Works with this tag". The question before deleting a tag says how many works it will be removed from.
+- Work: typing a tag the work already has shows it grayed out as "Already tagged". Picking it briefly highlights the tag.
+- Edit Tag: saved aliases are listed with their number of works, a Rename button and an × to remove them. Renaming an alias carries through to its works, so fixing a typo no longer takes the alias off them.
+
+### 🐞
+- The default content warnings "Explicit sex" and "Sexual assault" are now "Explicit Sex" and "Sexual Assault", like other tags.
+
+
 ## 0.6.0 (2026-11-21)
 
 - Tag pages: aliases can be added and removed in Edit Tag. Typing an alias anywhere finds its tag.
-- Tag pages: adding an alias that is already a tag of its own offers to merge the two. Works, aliases and the tags inside move over, and a content warning carries across. Merged works keep showing the name they had.
+- Tag pages: adding an alias that is already a tag of its own offers to merge the two. When this happens, Works, aliases and the child tags move over to the new tag, and a content warning carries across. Merged works keep showing the name they had, but as an alias to the new tag (eg. `Yaoi` becomes `Yaoi (Boys' Love)`.
 - Work pages: a tag added by an alias shows both names, like "M/M (Boys' Love)". Its pop-up links to the works tagged with that alias.
 - Tag suggestions: an alias match shows "aka" and the tag's name, and adds the tag by that alias. A child tag's parent is suggested straight after it.
 - Library: filtering by an alias shows only the works tagged with that alias. Aliases on a tag's page link to these lists.

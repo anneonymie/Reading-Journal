@@ -16,8 +16,8 @@
       </p>
       {% if tag.description_md %}<div class="prose">{{ tag.description_md|md }}</div>{% else %}<p class="hint">No description yet.</p>{% endif %}
       <dl class="facts tag-facts">
-        {% if aliases %}<dt>Aliases</dt><dd>{% for a in aliases %}<a href="{{ url_for('journal.library', alias=a) }}" title="Works tagged {{ a }}">{{ a }}</a>{{ ", " if not loop.last }}{% endfor %}</dd>{% endif %}
-        {% if parent %}<dt>Inside</dt><dd>{{ tag_chip(parent) }}</dd>{% endif %}
+        {% if aliases %}<dt>Aliases</dt><dd>{% for a in aliases %}<a href="{{ url_for('journal.library', alias=a.alias) }}" title="Works tagged {{ a.alias }}">{{ a.alias }}</a>{{ ", " if not loop.last }}{% endfor %}</dd>{% endif %}
+        {% if parent %}<dt>Parent tag</dt><dd>{{ tag_chip(parent) }}</dd>{% endif %}
         {% if children %}<dt>Contains</dt><dd><ul class="chips">{% for ch in children %}<li>{{ tag_chip(ch) }}</li>{% endfor %}</ul></dd>{% endif %}
       </dl>
       {% if tag.is_cw and not_cw_inside %}
@@ -32,7 +32,7 @@
       {% endif %}
     </div>
     <form method="post" action="{{ url_for('journal.tag_update', tag_id=tag.id) }}" class="stack" data-form hidden
-          data-tag-form data-tag-name="{{ tag.name }}">
+          data-tag-form data-tag-name="{{ tag.name }}" data-cw-names='{{ cw_names|tojson }}' data-ctrl-enter>
       <label class="field"><span>Name</span><input name="name" value="{{ tag.name }}" maxlength="100" required></label>
       <div class="row">
         <label class="field">
@@ -42,41 +42,72 @@
             {% for c in categories %}<option value="{{ c.id }}" {% if c.id == tag.category_id %}selected{% endif %}>{{ c.name }}</option>{% endfor %}
           </select>
         </label>
-        <label class="field">
-          <span>Inside</span>
-          <input name="parent" value="{{ parent.name if parent else '' }}" maxlength="100" autocomplete="off"
-                 list="parent-choices" placeholder="No parent tag" data-parent-input>
-        </label>
-        <datalist id="parent-choices">
-          {% for p in parent_choices %}<option value="{{ p.name }}"{% if p.is_cw %} data-cw{% endif %}></option>{% endfor %}
-        </datalist>
-      </div>
-      <label class="check"><input type="checkbox" name="cw" value="1" {% if tag.is_cw %}checked{% endif %}> Content warning</label>
-      <div class="field repeat" data-repeat="+ Add another alias">
-        <span>Aliases</span>
-        <p class="hint">Typing an alias finds this tag. A name that's already a tag of its own can be merged into this one.</p>
-        {% for a in aliases or [""] %}
-        <div class="text-row" data-repeat-row>
-          <input name="alias" value="{{ a }}" maxlength="100" autocomplete="off" placeholder="Also known as" aria-label="Alias {{ loop.index }}">
+        {# The same suggestions as Add a tag, but picking one only fills the box in. #}
+        <div class="field">
+          <label for="parent-input">Parent tag</label>
+          <div class="tag-input-wrap">
+            <input id="parent-input" name="parent" value="{{ parent.name if parent else '' }}" maxlength="100" autocomplete="off"
+                   placeholder="No parent tag" data-tag-input data-fill-only data-parent-for="{{ tag.id }}" data-parent-input>
+          </div>
         </div>
-        {% endfor %}
+      </div>
+      <label class="check"><input type="checkbox" name="cw" value="1" {% if tag.is_cw %}checked{% endif %}> Make this tag a Content Warning</label>
+      <div class="field repeat tag-aliases" data-repeat="+ Add another alias">
+        <span>Aliases</span>
+        <p class="hint">Typing an alias finds this tag. With Show on works ticked, a work tagged by it shows both names, like “Yaoi (Boys&#39; Love)”. Untick it for spellings and abbreviations.</p>
+        {# A saved alias is renamed or removed on purpose, never by retyping it, so its works can't end up
+           with a different alias by accident. Nothing changes until the tag is saved. #}
+        {% if aliases %}
+        <ul class="alias-list">
+          {% for a in aliases %}
+          <li data-alias-row data-alias="{{ a.alias }}" data-works="{{ a.works }}">
+            <input type="hidden" name="alias_was" value="{{ a.alias }}">
+            <input type="hidden" name="alias_remove" value="">
+            <span class="alias-name" data-alias-label>{{ a.alias }}</span>
+            <input name="alias_now" value="{{ a.alias }}" maxlength="100" autocomplete="off" aria-label="New name for the alias {{ a.alias }}" hidden>
+            <span class="count">{{ a.works }} {{ 'work' if a.works == 1 else 'works' }}</span>
+            <label class="check alias-show"><input type="checkbox" name="alias_show" value="{{ a.alias }}" {% if a.show_on_works %}checked{% endif %} data-alias-show> Show on works</label>
+            <button type="button" class="link" data-alias-rename aria-label="Rename the alias {{ a.alias }}">Rename</button>
+            <button type="button" class="alias-x" data-alias-remove aria-label="Remove the alias {{ a.alias }}" title="Remove">×</button>
+            <button type="button" class="link" data-alias-undo hidden>Undo</button>
+            <span class="hint alias-status" role="status" data-alias-status></span>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+        <div class="text-row" data-repeat-row>
+          <input name="alias" value="" maxlength="100" autocomplete="off" placeholder="Also known as" aria-label="New alias 1">
+        </div>
       </div>
       <label class="field">
         <span>Description</span>
-        <textarea name="description_md" rows="4" data-ctrl-enter>{{ tag.description_md or "" }}</textarea>
+        <textarea name="description_md" rows="4">{{ tag.description_md or "" }}</textarea>
       </label>
       <div class="actions">
         <button type="submit" class="secondary">Save tag</button>
         <button type="button" class="link" data-cancel>Cancel</button>
         <button type="submit" class="link danger-text" formaction="{{ url_for('journal.tag_delete', tag_id=tag.id) }}"
-                data-confirm="Delete the tag {{ tag.name }}?{% if works %} It comes off {{ works|length }} {{ 'work' if works|length == 1 else 'works' }}.{% endif %}">Delete tag</button>
+                data-confirm="Delete the tag {{ tag.name }}?{% if works %} It will also be removed from {{ works|length }} {{ 'work' if works|length == 1 else 'works' }}.{% endif %}">Delete tag</button>
       </div>
     </form>
+    <dialog class="alias-dialog" data-alias-dialog aria-labelledby="alias-question">
+      <form method="dialog" class="stack">
+        <p id="alias-question" data-question></p>
+        <label class="check"><input type="radio" name="works" value="plain"> <span></span></label>
+        <label class="check"><input type="radio" name="works" value="child"> <span></span></label>
+        <label class="check"><input type="radio" name="works" value="untag"> <span></span></label>
+        <p class="hint">Nothing changes until the tag is saved.</p>
+        <div class="actions">
+          <button type="submit" value="remove">Remove alias</button>
+          <button type="submit" value="cancel" class="link" formnovalidate>Cancel</button>
+        </div>
+      </form>
+    </dialog>
   </div>
 
   <section class="tag-works-section">
     <div class="category-head">
-      <h2>Works <span class="count">{{ works|length }}</span></h2>
+      <h2>Works with this tag <span class="count">{{ works|length }}</span></h2>
       {% if library_count %}<a href="{{ url_for('journal.library', tag=tag.id) }}">Show in library{% if children %}, with the tags inside it ({{ library_count }}){% endif %}</a>{% endif %}
     </div>
     {% if works %}

@@ -21,7 +21,8 @@ Flask app served by waitress. Server-rendered Jinja templates; plain SQL through
 - `run.py`: entry point. Reads `JOURNAL_DATA`, `JOURNAL_HOST`, `JOURNAL_PORT` and starts waitress. `start.bat` sets up `.venv` and runs it.
 - `journal/__init__.py`: `VERSION` (the release version, shown in the footer) and `create_app(data_dir)`, which creates the data folder, runs `init_db` and closes the per-request connection on teardown.
 - `journal/db.py`: `connect()` (the only way to open a connection; turns on foreign keys), `init_db()` (creates, upgrades or refuses the database), `MIGRATIONS` (upgrade steps), `load_starter_tags()`, `SetupError`.
-- `journal/starter_tags.json`: the starter tag categories and tags, loaded into a new journal and by the version 5 upgrade (the version 7 upgrade adds only Original Language).
+- `journal/starter_tags.csv` and `journal/starter_categories.csv`: the starter tag packs (one row per tag, with descriptions and sources) and their categories, loaded into a new journal. Saved as UTF-8 with a byte order mark so Excel shows accents. `journal/starter_tags_for_upgrades.json` is the list as released in 0.6.0, used only by the version 5 and 7 upgrades. Never edit it.
+- `tag_style.md`: how tag names and descriptions are written.
 - `journal/views.py`: every route, in one blueprint `bp`, plus form parsing and validation. Get the request's connection with `db()`. `/media/<path>` serves images from the data folder.
 - `journal/images.py`: `store_image()`. Validates uploads with Pillow and stores them as `images/<sha[:2]>/<sha>.<ext>`, deduped by hash.
 - `journal/text.py`: Markdown rendering (raw HTML disabled), UTC timestamp helpers, number formatting.

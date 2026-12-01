@@ -767,10 +767,12 @@ def find_or_create_tag(c, name):
     return find_tag(name) or c.execute("INSERT INTO tag(name) VALUES (?)", (name,)).lastrowid
 
 
-def suggest_tags(query, exclude=(), limit=8):
+def suggest_tags(query, exclude=(), on_work=(), extras=True, limit=8):
     """Clever tag search: exact name or alias, then names starting with it, then words starting
     with it, then anything containing it, then near misses (typos). If there's room left,
-    tags often used on the same works as the best match follow, marked as similar."""
+    tags often used on the same works as the best match follow, marked as similar.
+    Tags in on_work still match, marked as already there, after the others that match as well.
+    Without extras, only tags matching the text are found: no parents or similar tags."""
     q = " ".join(query.split()).casefold()
     if not q:
         return []
@@ -799,18 +801,20 @@ def suggest_tags(query, exclude=(), limit=8):
         tag = tags[tag_id]
         found.append({"id": tag_id, "name": tag["name"], "color": tag["color"], "alias": alias,
                       "category": tag["category_name"], "rank": rank})
-    found.sort(key=lambda s: (s["rank"], len(s["name"]), s["name"].casefold()))
+        if tag_id in on_work:
+            found[-1]["on_work"] = True
+    found.sort(key=lambda s: (s["rank"], s.get("on_work", False), len(s["name"]), s["name"].casefold()))
     found = found[:limit]
     # The best match's parent comes straight after it (typing Danmei: Danmei, then Boys' Love).
-    parent_id = tags[found[0]["id"]]["parent_id"] if found else None
-    if parent_id and parent_id not in exclude:
+    parent_id = tags[found[0]["id"]]["parent_id"] if found and extras else None
+    if parent_id and parent_id not in exclude and parent_id not in on_work:
         parent = tags[parent_id]
         found = [s for s in found if s["id"] != parent_id]
         found.insert(1, {"id": parent_id, "name": parent["name"], "color": parent["color"], "alias": None,
                          "category": parent["category_name"], "parent_of": found[0]["name"]})   # the tag's own name, even if an alias matched
         found = found[:limit]
-    if found and len(found) < limit:
-        taken = {s["id"] for s in found} | set(exclude)
+    if found and extras and len(found) < limit:
+        taken = {s["id"] for s in found} | set(exclude) | set(on_work)
         for row in db().execute(f"""{TAG_SELECT} JOIN (
                     SELECT b.tag_id, COUNT(*) AS n FROM work_tag a JOIN work_tag b ON b.work_id = a.work_id
                     WHERE a.tag_id = ? AND b.tag_id <> a.tag_id GROUP BY b.tag_id) s ON s.tag_id = t.id
@@ -828,18 +832,15 @@ def suggest_tags(query, exclude=(), limit=8):
 @bp.get("/tags/suggest")
 def tags_suggest():
     q = request.args.get("q", "")
-    exclude = ()
-    if request.args.get("work", "").isdigit():
-        exclude = {r[0] for r in db().execute("SELECT tag_id FROM work_tag WHERE work_id = ?",
-                                              (int(request.args["work"]),))}
-    found = suggest_tags(q, exclude)
-    # Typing the name or alias of a tag the work already has says so, rather than offering to create it.
-    already = find_tag(" ".join(q.split()))
-    if already in exclude:
-        tag = get_tag_or_404(already)
-        found.insert(0, {"id": already, "name": tag["name"], "color": tag["color"], "alias": None,
-                         "category": tag["category_name"], "on_work": True})
-    return jsonify(found)
+    ids = lambda sql, arg: {r[0] for r in db().execute(sql, (int(arg),))}
+    # Choosing a parent: any tag but itself and the tags already inside it (that would loop).
+    parent_for = request.args.get("parent_for", "")
+    if parent_for.isdigit():
+        inside = ids("SELECT tag_id FROM tag_ancestor WHERE ancestor_id = ?", parent_for)
+        return jsonify(suggest_tags(q, exclude=inside, extras=False))
+    work = request.args.get("work", "")
+    on_work = ids("SELECT tag_id FROM work_tag WHERE work_id = ?", work) if work.isdigit() else ()
+    return jsonify(suggest_tags(q, on_work=on_work))
 
 
 def work_tags(work_id):
@@ -853,9 +854,11 @@ def work_tag_reasons(work_id):
 
 
 def work_tag_aliases(work_id):
-    """The alias each tag was added by, spelled as the alias is now (e.g. {Boys' Love's id: 'M/M'})."""
+    """The alias each tag was added by, spelled as the alias is now (e.g. {Boys' Love's id: 'M/M'}),
+    for aliases set to show on works."""
     return {r[0]: r[1] for r in db().execute(
-        "SELECT wt.tag_id, a.alias FROM work_tag wt JOIN tag_alias a ON a.alias = wt.alias WHERE wt.work_id = ?",
+        """SELECT wt.tag_id, a.alias FROM work_tag wt JOIN tag_alias a ON a.alias = wt.alias
+           WHERE wt.work_id = ? AND a.show_on_works = 1""",
         (work_id,))}
 
 
@@ -953,7 +956,9 @@ def tag_page(tag_id):
                          JOIN format f ON f.code = w.format_code
                          LEFT JOIN image i ON i.id = w.cover_image_id
                          WHERE wt.tag_id = ? ORDER BY w.title COLLATE NOCASE""", (tag_id,)).fetchall()
-    aliases = [r[0] for r in c.execute("SELECT alias FROM tag_alias WHERE tag_id = ? ORDER BY alias COLLATE NOCASE", (tag_id,))]
+    aliases = c.execute("""SELECT a.alias, a.show_on_works,
+                                  (SELECT COUNT(*) FROM work_tag wt WHERE wt.alias = a.alias) AS works
+                           FROM tag_alias a WHERE a.tag_id = ? ORDER BY a.alias COLLATE NOCASE""", (tag_id,)).fetchall()
     parent = get_tag_or_404(tag["parent_id"]) if tag["parent_id"] else None
     children = c.execute(f"{TAG_SELECT} WHERE t.parent_id = ? ORDER BY t.name COLLATE NOCASE", (tag_id,)).fetchall()
     # The tags "Apply CW to all its children" would change: inside it at any depth, not CWs yet.
@@ -961,33 +966,33 @@ def tag_page(tag_id):
         """SELECT t.name FROM tag_ancestor ta JOIN tag t ON t.id = ta.tag_id
            WHERE ta.ancestor_id = ? AND ta.depth > 0 AND t.id NOT IN (SELECT tag_id FROM cw_setting)
            ORDER BY t.name COLLATE NOCASE""", (tag_id,))]
-    # Tags it could go inside: any but itself and the tags already inside it (that would loop).
-    parent_choices = c.execute(f"""{TAG_SELECT} WHERE t.id NOT IN (SELECT tag_id FROM tag_ancestor WHERE ancestor_id = ?)
-                                   ORDER BY t.name COLLATE NOCASE""", (tag_id,)).fetchall()
+    # Every name of a CW tag: choosing one as the parent asks whether to make this tag a CW too.
+    cw_names = [r[0] for r in c.execute("""SELECT name FROM tag WHERE id IN (SELECT tag_id FROM cw_setting)
+                                           UNION ALL SELECT alias FROM tag_alias WHERE tag_id IN (SELECT tag_id FROM cw_setting)""")]
     library_count = c.execute(f"SELECT COUNT(*) FROM work w WHERE {TAGGED_OR_INSIDE}", (tag_id,)).fetchone()[0]
     return render_template("tag.html", tag=tag, works=works, aliases=aliases, parent=parent,
-                           children=children, not_cw_inside=not_cw_inside, parent_choices=parent_choices,
+                           children=children, not_cw_inside=not_cw_inside, cw_names=cw_names,
                            library_count=library_count, categories=categories())
 
 
 def read_parent(tag):
-    """The tag named in the Inside box (a name or alias), or None when it's blank.
+    """The tag named in the Parent tag box (a name or alias), or None when it's blank.
     An unknown name, or one that would loop, keeps the current parent and says why."""
     raw = clean_tag_name(request.form.get("parent"))
     if not raw:
         return None
     parent_id = find_tag(raw)
     if parent_id is None:
-        flash(f"There's no tag called “{raw}”, so Inside wasn't changed.")
+        flash(f"There's no tag called “{raw}”, so the parent tag wasn't changed.")
         return tag["parent_id"]
     if db().execute("SELECT 1 FROM tag_ancestor WHERE tag_id = ? AND ancestor_id = ?", (parent_id, tag["id"])).fetchone():
-        flash(f"{tag['name']} can't go inside itself or a tag inside it, so Inside wasn't changed.")
+        flash(f"{tag['name']} can't go inside itself or a tag inside it, so the parent tag wasn't changed.")
         return tag["parent_id"]
     return parent_id
 
 
 def read_other_names(name):
-    """The Aliases boxes: tidied, without blanks, repeats or the tag's own name."""
+    """The boxes for new aliases: tidied, without blanks, repeats or the tag's own name."""
     seen, names = {name.casefold()}, []
     for raw in request.form.getlist("alias"):
         n = clean_tag_name(raw)
@@ -995,6 +1000,74 @@ def read_other_names(name):
             seen.add(n.casefold())
             names.append(n)
     return names
+
+
+# What happens to the works tagged by an alias when it's removed.
+ALIAS_REMOVALS = ("plain", "child", "untag")
+
+
+def read_alias_changes(tag):
+    """What to do with each saved alias: (renames as [old, new], removals as [alias, what happens to its works],
+    show on works as [alias, 1 or 0]). Each saved alias sends its name, the name it should have, a removal
+    if × was picked, and its name again in alias_show if Show on works is ticked, so renaming one is
+    never mistaken for removing it and adding another."""
+    tag_id = tag["id"]
+    current = {r[0].casefold(): r[0] for r in db().execute("SELECT alias FROM tag_alias WHERE tag_id = ?", (tag_id,))}
+    renames, removals, shows = [], [], []
+    shown = {a.casefold() for a in request.form.getlist("alias_show")}
+    for was, now, remove in zip(request.form.getlist("alias_was"), request.form.getlist("alias_now"),
+                                request.form.getlist("alias_remove")):
+        alias = current.pop(was.casefold(), None)
+        if alias is None:   # already gone, or not this tag's
+            continue
+        now = clean_tag_name(now)
+        if remove:
+            removals.append((alias, remove if remove in ALIAS_REMOVALS else "plain"))
+            continue
+        shows.append((alias, int(was.casefold() in shown)))
+        if now and now != alias:
+            taken = db().execute("SELECT name FROM tag WHERE name = ? AND id <> ?", (now, tag_id)).fetchone()
+            other = db().execute("""SELECT t.name FROM tag_alias a JOIN tag t ON t.id = a.tag_id
+                                    WHERE a.alias = ? AND t.id <> ?""", (now, tag_id)).fetchone()
+            if taken:
+                flash(f"There's already a tag called “{taken[0]}”, so the alias “{alias}” wasn't renamed.")
+            elif other:
+                flash(f"“{now}” is already an alias of {other[0]}, so the alias “{alias}” wasn't renamed.")
+            else:
+                renames.append((alias, now))
+    return renames, removals, shows
+
+
+def remove_alias(c, tag_id, name, category_id, alias, works):
+    """Remove an alias. Its works become tagged with just the tag (plain), with a new child tag
+    named after the alias (child), or lose the tag (untag)."""
+    if works == "child" and alias.casefold() == name.casefold():   # the tag itself is taking this name
+        works = "plain"
+    if works == "untag":
+        c.execute("DELETE FROM work_tag WHERE tag_id = ? AND alias = ?", (tag_id, alias))
+    tagged = [r[0] for r in c.execute("SELECT work_id FROM work_tag WHERE tag_id = ? AND alias = ?", (tag_id, alias))]
+    c.execute("DELETE FROM tag_alias WHERE alias = ?", (alias,))   # works still tagged by it show just the tag
+    if works == "child":
+        child_id = c.execute("INSERT INTO tag(name, category_id, parent_id) VALUES (?, ?, ?)",
+                             (alias, category_id, tag_id)).lastrowid
+        # Its works keep the content warning they had.
+        c.execute("INSERT INTO cw_setting(tag_id, blur, badge) SELECT ?, blur, badge FROM cw_setting WHERE tag_id = ?",
+                  (child_id, tag_id))
+        c.executemany("UPDATE work_tag SET tag_id = ? WHERE tag_id = ? AND work_id = ?",
+                      [(child_id, tag_id, w) for w in tagged])
+        flash(f"{alias} is now a tag of its own, inside {name}.")
+
+
+def finish_alias_rename(c, name, interim, new):
+    """Give an alias its new name; its works follow. A name that's already an alias of the tag,
+    or the tag's own name, combines the two."""
+    existing = c.execute("SELECT alias FROM tag_alias WHERE alias = ?", (new,)).fetchone()
+    if existing:
+        c.execute("UPDATE work_tag SET alias = ? WHERE alias = ?", (existing[0], interim))
+    if existing or new.casefold() == name.casefold():
+        c.execute("DELETE FROM tag_alias WHERE alias = ?", (interim,))
+    else:
+        c.execute("UPDATE tag_alias SET alias = ? WHERE alias = ?", (new, interim))
 
 
 @bp.post("/tags/<int:tag_id>")
@@ -1006,37 +1079,36 @@ def tag_update(tag_id):
         flash(f"There's already a tag or alias called “{name}”, so the name wasn't changed.")
         name = tag["name"]
     parent_id = read_parent(tag) if "parent" in request.form else tag["parent_id"]
+    category_id = read_category_id(request.form.get("category"))
+    renames, removals, shows = read_alias_changes(tag)
     to_merge = []
     with db() as c:
+        set_cw(c, tag_id, request.form.get("cw") == "1")
+        c.executemany("UPDATE tag_alias SET show_on_works = ? WHERE alias = ?", [(on, a) for a, on in shows])
+        for alias, works in removals:
+            remove_alias(c, tag_id, name, category_id, alias, works)
+        # Renamed aliases first step aside to a name nobody can type, so two can swap names
+        # and the tag can take an alias's old name.
+        for i, (alias, _) in enumerate(renames):
+            c.execute("UPDATE tag_alias SET alias = ? WHERE alias = ?", (f"\n{i}", alias))
         # Renaming a tag to one of its own aliases swaps them: the alias goes, since a name and alias can't match.
         c.execute("DELETE FROM tag_alias WHERE alias = ? AND tag_id = ?", (name, tag_id))
         c.execute("UPDATE tag SET name = ?, category_id = ?, description_md = ?, parent_id = ? WHERE id = ?",
-                  (name, read_category_id(request.form.get("category")),
-                   (request.form.get("description_md") or "").strip() or None, parent_id, tag_id))
-        set_cw(c, tag_id, request.form.get("cw") == "1")
-        if "alias" in request.form:
-            # Aliases still listed are kept as they are, so works added by them keep showing them.
-            # Removing one makes those works show just the tag's name.
-            current = {r[0].casefold(): r[0] for r in c.execute("SELECT alias FROM tag_alias WHERE tag_id = ?", (tag_id,))}
-            kept = set()
-            for n in read_other_names(name):
-                key = n.casefold()
-                if key in current:
-                    kept.add(key)
-                    if current[key] != n:   # only the capitals changed
-                        c.execute("UPDATE tag_alias SET alias = ? WHERE alias = ?", (n, current[key]))
-                    continue
-                owner = c.execute("SELECT id FROM tag WHERE name = ?", (n,)).fetchone()
-                if owner:   # a tag of its own: offer to merge it in, after saving the rest
-                    to_merge.append(owner[0])
-                elif find_tag(n):
-                    owner = get_tag_or_404(find_tag(n))
-                    flash(f"“{n}” is already an alias of {owner['name']}, so it wasn't added.")
-                else:
-                    c.execute("INSERT INTO tag_alias(alias, tag_id) VALUES (?, ?)", (n, tag_id))
-            for key, alias in current.items():
-                if key not in kept:
-                    c.execute("DELETE FROM tag_alias WHERE alias = ?", (alias,))
+                  (name, category_id, (request.form.get("description_md") or "").strip() or None, parent_id, tag_id))
+        for i, (_, new) in enumerate(renames):
+            finish_alias_rename(c, name, f"\n{i}", new)
+        # New aliases only ever add; they never change works already tagged.
+        for n in read_other_names(name):
+            owner = c.execute("SELECT id FROM tag WHERE name = ?", (n,)).fetchone()
+            if owner:   # a tag of its own: offer to merge it in, after saving the rest
+                to_merge.append(owner[0])
+            elif find_tag(n) == tag_id:   # already one of its aliases
+                continue
+            elif find_tag(n):
+                owner = get_tag_or_404(find_tag(n))
+                flash(f"“{n}” is already an alias of {owner['name']}, so it wasn't added.")
+            else:
+                c.execute("INSERT INTO tag_alias(alias, tag_id) VALUES (?, ?)", (n, tag_id))
     if to_merge:
         return redirect(url_for(".tag_merge_page", tag_id=tag_id, other=to_merge))
     return redirect(url_for(".tag_page", tag_id=tag_id))

@@ -6,7 +6,7 @@
 <h1>{{ "Edit " ~ work.title if work else "Add Work" }}</h1>
 {{ errors_box(errors, conflicts) }}
 
-<form method="post" enctype="multipart/form-data" class="stack work-form">
+<form method="post" enctype="multipart/form-data" class="stack work-form" data-ctrl-enter>
   <p class="hint"><span class="required" aria-hidden="true">*</span> Required</p>
   <label class="field">
     <span>Title <span class="required" aria-hidden="true">*</span></span>

@@ -413,7 +413,9 @@ END;
 -- Aliases resolve to a canonical tag; an alias can't also be a tag name
 CREATE TABLE tag_alias (
     alias  TEXT PRIMARY KEY COLLATE NOCASE,
-    tag_id INTEGER NOT NULL REFERENCES tag(id) ON DELETE CASCADE
+    tag_id INTEGER NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
+    -- 1: a work tagged by it shows "Yaoi (Boys' Love)"; 0: just "Boys' Love". The work remembers either way.
+    show_on_works INTEGER NOT NULL DEFAULT 1 CHECK (show_on_works IN (0,1))
 ) STRICT;
 
 CREATE TRIGGER tag_alias_no_clash_ins
@@ -549,9 +551,9 @@ CREATE TRIGGER tag_alias_search_del AFTER DELETE ON tag_alias BEGIN
 END;
 
 -- Default content warnings (inserted after the search triggers so they're indexed)
-INSERT INTO tag (name) VALUES ('Explicit sex'), ('Violence'), ('Sexual assault');
+INSERT INTO tag (name) VALUES ('Explicit Sex'), ('Violence'), ('Sexual Assault');
 INSERT INTO cw_setting (tag_id, is_default)
-    SELECT id, 1 FROM tag WHERE name IN ('Explicit sex','Violence','Sexual assault');
+    SELECT id, 1 FROM tag WHERE name IN ('Explicit Sex','Violence','Sexual Assault');
 
 -- ============================================================
 -- Lists
@@ -684,4 +686,4 @@ CREATE TABLE app_setting (
 ) STRICT;
 
 -- Schema version, for future migrations
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;

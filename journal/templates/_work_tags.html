@@ -13,7 +13,7 @@
       <li>
         {# Clicking a tag opens this pop-up: its category and CW (for every work) and this work's reason. #}
         <details class="tag-edit" data-tag-popup>
-          <summary class="chip{% if t.is_cw %} cw{% endif %}" style="--cat: {{ t.color }}"
+          <summary class="chip{% if t.is_cw %} cw{% endif %}" data-tag-id="{{ t.id }}" style="--cat: {{ t.color }}"
                    title="{{ t.category_name }}{% if reasons.get(t.id) %}: {{ reasons[t.id] }}{% endif %}">
             {%- if shown_as.get(t.id) %}{{ shown_as[t.id] }} <span class="alias-of">({{ t.name }})</span>{% else %}{{ t.name }}{% endif -%}
             {% if reasons.get(t.id) %}<span class="has-reason" aria-label="(has a reason)">*</span>{% endif -%}

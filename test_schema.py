@@ -284,17 +284,17 @@ def test_alias_and_name_cannot_collide():
     db = new_db()
     db.execute("INSERT INTO tag(id, name) VALUES (10, 'Enemies to Lovers')")
     db.execute("INSERT INTO tag(id, name) VALUES (11, 'Slow Burn')")
-    db.execute("INSERT INTO tag_alias VALUES ('Rivals to Lovers', 10)")
-    assert rejects(db, "INSERT INTO tag_alias VALUES ('enemies to LOVERS', 10)")
+    db.execute("INSERT INTO tag_alias(alias, tag_id) VALUES ('Rivals to Lovers', 10)")
+    assert rejects(db, "INSERT INTO tag_alias(alias, tag_id) VALUES ('enemies to LOVERS', 10)")
     assert rejects(db, "INSERT INTO tag(name) VALUES ('rivals to lovers')")
     assert rejects(db, "UPDATE tag SET name = 'Rivals to Lovers' WHERE id = 11")
     assert rejects(db, "UPDATE tag_alias SET alias = 'slow burn'")
-    assert rejects(db, "INSERT INTO tag_alias VALUES ('RIVALS TO LOVERS', 11)")   # alias used once
+    assert rejects(db, "INSERT INTO tag_alias(alias, tag_id) VALUES ('RIVALS TO LOVERS', 11)")   # alias used once
 
 def test_tag_search_index_stays_in_sync():
     db = new_db()
     db.execute("INSERT INTO tag(id, name) VALUES (10, 'Enemies to Lovers')")
-    db.execute("INSERT INTO tag_alias VALUES ('Rivals to Lovers', 10)")
+    db.execute("INSERT INTO tag_alias(alias, tag_id) VALUES ('Rivals to Lovers', 10)")
     q = "SELECT term, tag_id FROM tag_search WHERE tag_search MATCH ? ORDER BY term"
     assert db.execute(q, ("lover",)).fetchall() == [("Enemies to Lovers", 10), ("Rivals to Lovers", 10)]
     db.execute("UPDATE tag SET name = 'Enemies 2 Lovers' WHERE id = 10")
@@ -308,7 +308,7 @@ def test_tag_search_index_stays_in_sync():
 def test_default_cws_present_and_searchable():
     db = new_db()
     names = {r[0] for r in db.execute("SELECT t.name FROM cw_setting c JOIN tag t ON t.id = c.tag_id WHERE c.is_default = 1")}
-    assert names == {"Explicit sex", "Violence", "Sexual assault"}
+    assert names == {"Explicit Sex", "Violence", "Sexual Assault"}
     assert one(db, "SELECT COUNT(*) FROM tag_search WHERE tag_search MATCH 'violen'") == 1
 
 def test_tag_categories():
@@ -365,7 +365,7 @@ def test_untagged_image_has_no_cw():
 def test_work_remembers_the_alias_it_was_tagged_by():
     db = new_db()
     db.execute("INSERT INTO tag(id, name) VALUES (10, 'Boys'' Love'), (11, 'Fluff')")
-    db.execute("INSERT INTO tag_alias VALUES ('M/M', 10), ('Softness', 11)")
+    db.execute("INSERT INTO tag_alias(alias, tag_id) VALUES ('M/M', 10), ('Softness', 11)")
     db.execute("INSERT INTO work_tag(work_id, tag_id, alias) VALUES (1, 10, 'm/m')")   # capitals don't matter
     assert rejects(db, "INSERT INTO work_tag(work_id, tag_id, alias) VALUES (2, 10, 'Softness')")   # another tag's alias
     assert rejects(db, "INSERT INTO work_tag(work_id, tag_id, alias) VALUES (2, 10, 'Nope')")       # not an alias
@@ -428,7 +428,7 @@ def test_integrity():
     db = new_db()
     assert one(db, "PRAGMA integrity_check") == "ok"
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert one(db, "PRAGMA user_version") == 7
+    assert one(db, "PRAGMA user_version") == 8
 
 
 if __name__ == "__main__":

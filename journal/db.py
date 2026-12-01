@@ -3,14 +3,18 @@
 Every connection goes through connect(), which switches on foreign keys.
 SQLite leaves them off by default, and without them deletes don't cascade.
 """
+import csv
 import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
-STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags.json"
-SCHEMA_VERSION = 7
+STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags.csv"
+STARTER_CATEGORIES_PATH = Path(__file__).resolve().parent / "starter_categories.csv"
+# The starter tags as they were in 0.6.0, for the upgrades that load them. Never edit it.
+UPGRADE_STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags_for_upgrades.json"
+SCHEMA_VERSION = 8
 MIN_SQLITE = (3, 43, 0)
 
 
@@ -49,7 +53,7 @@ def _v4_to_v5(conn):
                         position       INTEGER NOT NULL DEFAULT 0
                     ) STRICT""")
     conn.execute("ALTER TABLE tag ADD COLUMN category_id INTEGER REFERENCES tag_category(id) ON DELETE SET NULL")
-    load_starter_tags(conn)
+    load_upgrade_starter_tags(conn)
     # The old fixed word 'genre' becomes the Genre category; the other old words had no meaning in the app.
     conn.execute("""UPDATE tag SET category_id = (SELECT id FROM tag_category WHERE name = 'Genre')
                     WHERE category = 'genre' AND category_id IS NULL""")
@@ -95,57 +99,116 @@ def _v6_to_v7(conn):
                         UPDATE work_tag SET alias = NULL WHERE alias = NEW.alias AND tag_id <> NEW.tag_id;
                     END""")
     # New starter category: the language a work was first published in.
-    load_starter_tags(conn, only={"Original Language"})
+    load_upgrade_starter_tags(conn, only={"Original Language"})
 
 
-def load_starter_tags(conn, only=None):
-    """Add the starter categories and tags from starter_tags.json (or just the categories named in `only`).
+def _v7_to_v8(conn):
+    # Each alias can show on works ("Yaoi (Boys' Love)") or not (just "Boys' Love"). All start shown, as before.
+    conn.execute("""ALTER TABLE tag_alias ADD COLUMN
+                    show_on_works INTEGER NOT NULL DEFAULT 1 CHECK (show_on_works IN (0,1))""")
+    # Two default CWs get capitals like every other tag, unless they've been renamed since.
+    for old, new in (("Explicit sex", "Explicit Sex"), ("Sexual assault", "Sexual Assault")):
+        conn.execute("UPDATE tag SET name = ? WHERE name = ? COLLATE BINARY", (new, old))
 
-    Anything that already exists by name is left as it is, except that an uncategorized
-    tag gets its starter category and a starter CW is marked. Aliases that would clash
-    with an existing name, and nesting that would loop, are skipped.
-    """
-    data = json.loads(STARTER_TAGS_PATH.read_text(encoding="utf-8"))
-    if only is not None:
-        data["categories"] = [cat for cat in data["categories"] if cat["name"] in only]
+
+# General is the base every journal gets; the others are add-ons, each bringing its own tags.
+STARTER_PACKS = ("General", "18+ Romance", "BL", "GL")
+TAG_COLUMNS = ["Pack", "Category", "Tag", "Parent", "CW", "Aliases", "Aliases not shown on works", "Description", "Sources"]
+
+
+def split_names(cell):
+    """A spreadsheet cell holding several names, separated by semicolons."""
+    return [n.strip() for n in (cell or "").split(";") if n.strip()]
+
+
+def read_starter_files(tags_path=STARTER_TAGS_PATH, categories_path=STARTER_CATEGORIES_PATH, packs=None):
+    """The starter categories and tags from the two spreadsheet files, for the packs named (all if None).
+
+    Saved as UTF-8 with a marker at the start, so Excel shows accented letters. A tag listed in
+    several packs is one tag with every pack's aliases."""
+    with open(categories_path, encoding="utf-8-sig", newline="") as f:
+        categories = [{"name": r["Category"].strip(), "color": r["Color"].strip().lower(), "description": r["Description"].strip()}
+                      for r in csv.DictReader(f) if r["Category"].strip()]
+    tags = []
+    with open(tags_path, encoding="utf-8-sig", newline="") as f:
+        for r in csv.DictReader(f):
+            if not r["Tag"].strip() or (packs is not None and r["Pack"].strip() not in packs):
+                continue
+            tags.append({"name": r["Tag"].strip(), "category": r["Category"].strip(), "parent": r["Parent"].strip() or None,
+                         "cw": r["CW"].strip().lower() == "yes",
+                         "aliases": [(a, True) for a in split_names(r["Aliases"])]
+                                    + [(a, False) for a in split_names(r["Aliases not shown on works"])],
+                         "description": r["Description"].strip() or None})
+    return categories, tags
+
+
+def load_starter_tags(conn, packs=None):
+    """Add the starter tags from starter_tags.csv for a new journal: General plus the add-on packs named,
+    or every pack if None."""
+    add_starter_tags(conn, *read_starter_files(packs=None if packs is None else {"General", *packs}))
+
+
+def load_upgrade_starter_tags(conn, only=None):
+    """The starter tags as released in 0.6.0, for the version 5 and 7 upgrades (just the categories named in `only`).
+    starter_tags_for_upgrades.json never changes, so those upgrades always do the same thing."""
+    data = json.loads(UPGRADE_STARTER_TAGS_PATH.read_text(encoding="utf-8"))
+    cats = [c for c in data["categories"] if only is None or c["name"] in only]
+    parent_of = {child: t["name"] for c in cats for t in c["tags"] for child in t["children"]}
+    add_starter_tags(conn, [{k: c[k] for k in ("name", "color", "description")} for c in cats],
+                     [{"name": t["name"], "category": c["name"], "parent": parent_of.get(t["name"]), "cw": t["cw"],
+                       "aliases": [(a, True) for a in t["aliases"]], "description": None}
+                      for c in cats for t in c["tags"]])
+
+
+def add_starter_tags(conn, categories, tags):
+    """Add starter categories and tags. Anything that already exists by name is left as it is, except
+    that an uncategorized tag gets its starter category, a starter CW is marked, and a missing description
+    is filled in. A category is only added if a tag uses it. Aliases that would clash with an existing
+    name, a parent that isn't there, and nesting that would loop, are skipped."""
     one = lambda sql, args: conn.execute(sql, args).fetchone()
     position = one("SELECT coalesce(max(position) + 1, 0) FROM tag_category", ())[0]
-    for cat in data["categories"]:
-        if not one("SELECT 1 FROM tag_category WHERE name = ?", (cat["name"],)):
+    used = {t["category"] for t in tags}
+    for cat in categories:
+        if cat["name"] in used and not one("SELECT 1 FROM tag_category WHERE name = ?", (cat["name"],)):
             conn.execute("INSERT INTO tag_category(name, color, description_md, position) VALUES (?,?,?,?)",
                          (cat["name"], cat["color"], cat["description"], position))
             position += 1
-        cat_id = one("SELECT id FROM tag_category WHERE name = ?", (cat["name"],))[0]
-        for t in cat["tags"]:
-            if one("SELECT 1 FROM tag_alias WHERE alias = ?", (t["name"],)):
-                continue
-            conn.execute("INSERT OR IGNORE INTO tag(name, category_id) VALUES (?, ?)", (t["name"], cat_id))
-            tag_id = one("SELECT id FROM tag WHERE name = ?", (t["name"],))[0]
-            conn.execute("UPDATE tag SET category_id = ? WHERE id = ? AND category_id IS NULL", (cat_id, tag_id))
-            if t["cw"]:
-                conn.execute("INSERT OR IGNORE INTO cw_setting(tag_id) VALUES (?)", (tag_id,))
+    for t in tags:
+        if one("SELECT 1 FROM tag_alias WHERE alias = ?", (t["name"],)):
+            continue
+        cat = one("SELECT id FROM tag_category WHERE name = ?", (t["category"],))
+        cat_id = cat[0] if cat else None
+        conn.execute("INSERT OR IGNORE INTO tag(name, category_id) VALUES (?, ?)", (t["name"], cat_id))
+        tag_id = one("SELECT id FROM tag WHERE name = ?", (t["name"],))[0]
+        conn.execute("UPDATE tag SET category_id = ? WHERE id = ? AND category_id IS NULL", (cat_id, tag_id))
+        if t["description"]:
+            conn.execute("UPDATE tag SET description_md = ? WHERE id = ? AND description_md IS NULL", (t["description"], tag_id))
+        if t["cw"]:
+            conn.execute("INSERT OR IGNORE INTO cw_setting(tag_id) VALUES (?)", (tag_id,))
     # Aliases and nesting refer to other tags, so they go in once every tag exists.
-    for cat in data["categories"]:
-        for t in cat["tags"]:
-            row = one("SELECT id FROM tag WHERE name = ?", (t["name"],))
-            if row is None:
-                continue
-            for alias in t["aliases"]:
-                if not (one("SELECT 1 FROM tag WHERE name = ?", (alias,))
-                        or one("SELECT 1 FROM tag_alias WHERE alias = ?", (alias,))):
+    for t in tags:
+        row = one("SELECT id FROM tag WHERE name = ?", (t["name"],))
+        if row is None:
+            continue
+        for alias, shown in t["aliases"]:
+            if not (one("SELECT 1 FROM tag WHERE name = ?", (alias,))
+                    or one("SELECT 1 FROM tag_alias WHERE alias = ?", (alias,))):
+                if shown:   # the upgrades before version 8 have no show_on_works column yet
                     conn.execute("INSERT INTO tag_alias(alias, tag_id) VALUES (?, ?)", (alias, row[0]))
-            for child in t["children"]:
-                c = one("SELECT id, parent_id FROM tag WHERE name = ?", (child,))
-                if c and c["parent_id"] is None and not one(
-                        "SELECT 1 FROM tag_ancestor WHERE tag_id = ? AND ancestor_id = ?", (row[0], c["id"])):
-                    conn.execute("UPDATE tag SET parent_id = ? WHERE id = ?", (row[0], c["id"]))
+                else:
+                    conn.execute("INSERT INTO tag_alias(alias, tag_id, show_on_works) VALUES (?, ?, 0)", (alias, row[0]))
+        parent = one("SELECT id FROM tag WHERE name = ?", (t["parent"],)) if t["parent"] else None
+        current = one("SELECT parent_id FROM tag WHERE id = ?", (row[0],))[0]
+        if parent and current is None and not one(
+                "SELECT 1 FROM tag_ancestor WHERE tag_id = ? AND ancestor_id = ?", (parent[0], row[0])):
+            conn.execute("UPDATE tag SET parent_id = ? WHERE id = ?", (parent[0], row[0]))
 
 
 # Upgrade steps: MIGRATIONS[n](conn) takes a database from version n to n + 1.
 # All steps run in one transaction, so they must use conn.execute(), never
 # conn.executescript(), which commits part-way through.
 # old_schemas/ keeps each earlier schema.sql so tests can upgrade a real old database.
-MIGRATIONS = {2: _v2_to_v3, 3: _v3_to_v4, 4: _v4_to_v5, 5: _v5_to_v6, 6: _v6_to_v7}
+MIGRATIONS = {2: _v2_to_v3, 3: _v3_to_v4, 4: _v4_to_v5, 5: _v5_to_v6, 6: _v6_to_v7, 7: _v7_to_v8}
 
 
 class SetupError(RuntimeError):

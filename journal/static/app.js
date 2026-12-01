@@ -12,11 +12,13 @@
   // Date fields are stored as UTC text; give them a local date-time picker.
   const pad = (n) => String(n).padStart(2, "0");
   const toLocalValue = (d) =>
-    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   const toUtc = (d) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
   document.querySelectorAll("input.js-utc").forEach((hidden) => {
     const picker = document.createElement("input");
     picker.type = "datetime-local";
+    picker.step = "1";                    // show seconds, so entries in the same minute can be put in order
+    picker.max = "9999-12-31T23:59:59";   // keeps the year to 4 digits
     if (hidden.id) { picker.id = hidden.id; hidden.removeAttribute("id"); }
     if (hidden.value) {
       const d = new Date(hidden.value);
@@ -43,12 +45,12 @@
     });
   });
 
-  // Ctrl/Cmd + Enter posts.
-  document.querySelectorAll("textarea[data-ctrl-enter]").forEach((ta) => {
-    ta.addEventListener("keydown", (e) => {
+  // Ctrl/Cmd + Enter posts, from one text box or from anywhere in a form.
+  document.querySelectorAll("textarea[data-ctrl-enter], form[data-ctrl-enter]").forEach((el) => {
+    el.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        ta.form.requestSubmit();
+        (el.form || el).requestSubmit();
       }
     });
   });
@@ -68,27 +70,73 @@
   }
 
   // Repeating rows (creators, alternate titles): a button that adds a blank copy of the last row.
-  // Each creator row's tick boxes carry its row number.
+  // Enter moves on to the next box, adding one if needed, and pasting several lines fills a box per line.
+  // Each creator row's tick boxes carry its row number, so rows are renumbered after one is added.
+  const MAX_PASTED_LINES = 10;
   document.querySelectorAll("[data-repeat]").forEach((set) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "secondary";
     button.textContent = set.dataset.repeat;
-    button.addEventListener("click", () => {
-      const rows = set.querySelectorAll("[data-repeat-row]");
-      const row = rows[rows.length - 1].cloneNode(true);
+    const allRows = () => Array.from(set.querySelectorAll("[data-repeat-row]"));
+    const textOf = (row) => row.querySelector("input:not([type=checkbox])");
+    const addAfter = (after) => {
+      const row = after.cloneNode(true);
       row.querySelectorAll("input").forEach((input) => {
-        if (input.type === "checkbox") {
-          input.checked = false;
-          input.value = String(rows.length);
-        } else {
-          input.value = "";
-          const label = input.getAttribute("aria-label");
-          if (label) input.setAttribute("aria-label", label.replace(/\d+/, String(rows.length + 1)));
-        }
+        if (input.type === "checkbox") input.checked = false;
+        else input.value = "";
       });
-      button.before(row);
-      row.querySelector("input").focus();
+      after.after(row);
+      allRows().forEach((r, i) => r.querySelectorAll("input").forEach((input) => {
+        if (input.type === "checkbox") { input.value = String(i); return; }
+        const label = input.getAttribute("aria-label");
+        if (label) input.setAttribute("aria-label", label.replace(/\d+/, String(i + 1)));
+      }));
+      return row;
+    };
+    // The next row if it's blank, otherwise a new one.
+    const nextBlank = (row) => {
+      const rows = allRows();
+      const next = rows[rows.indexOf(row) + 1];
+      return next && !textOf(next).value.trim() ? next : addAfter(row);
+    };
+    button.addEventListener("click", () => {
+      const rows = allRows();
+      textOf(addAfter(rows[rows.length - 1])).focus();
+    });
+    set.addEventListener("keydown", (e) => {
+      const row = e.target.closest("[data-repeat-row]");
+      if (e.key !== "Enter" || !row || e.target !== textOf(row)) return;
+      if (e.ctrlKey || e.metaKey || e.isComposing) return;   // composing: Enter picks a word in a Japanese keyboard
+      e.preventDefault();
+      if (e.target.value.trim()) textOf(nextBlank(row)).focus();
+    });
+    set.addEventListener("paste", (e) => {
+      let row = e.target.closest("[data-repeat-row]");
+      if (!row || e.target !== textOf(row) || !e.clipboardData) return;
+      const lines = e.clipboardData.getData("text/plain").split(/\r\n|\r|\n/).map((s) => s.trim()).filter(Boolean);
+      if (lines.length < 2) return;   // one line: an ordinary paste
+      e.preventDefault();
+      const fit = (input) => { if (input.maxLength > 0) input.value = input.value.slice(0, input.maxLength); };
+      e.target.setRangeText(lines[0], e.target.selectionStart, e.target.selectionEnd, "end");
+      fit(e.target);
+      lines.slice(1, MAX_PASTED_LINES).forEach((line) => {
+        row = nextBlank(row);
+        textOf(row).value = line;
+        fit(textOf(row));
+      });
+      textOf(row).focus();
+      let note = set.querySelector(".paste-note");
+      if (!note) {
+        note = document.createElement("p");
+        note.className = "hint paste-note";
+        note.setAttribute("role", "status");
+        button.before(note);
+      }
+      const left = lines.length - MAX_PASTED_LINES;
+      note.hidden = left <= 0;
+      note.textContent = left > 0
+        ? `Only the first ${MAX_PASTED_LINES} lines were added. ${left} ${left === 1 ? "line was" : "lines were"} left out.` : "";
     });
     set.appendChild(button);
   });
@@ -279,38 +327,50 @@
     list.innerHTML = "";
     input.setAttribute("aria-expanded", "false");
   };
-  const pick = (input, li) => {
-    closeSuggestions(input);
-    if (li.dataset.onWork) { input.value = ""; return; }   // nothing to add
-    input.value = li.dataset.name;
-    input.form.requestSubmit();
-  };
   let pending = 0;
+  const pick = (input, li) => {
+    pending++;   // drop any suggestions still on their way
+    closeSuggestions(input);
+    if (li.dataset.onWork) {   // nothing to add: point out the tag that's already there
+      input.value = "";
+      const chip = document.querySelector(`#tags [data-tag-id="${li.dataset.onWork}"]`);
+      if (!chip) return;
+      chip.scrollIntoView({ block: "nearest" });
+      chip.classList.add("spotlight");
+      chip.addEventListener("animationend", () => chip.classList.remove("spotlight"), { once: true });
+      return;
+    }
+    input.value = li.dataset.name;
+    if (!input.hasAttribute("data-fill-only")) input.form.requestSubmit();
+  };
   document.addEventListener("input", async (e) => {
     const input = e.target;
     if (!input.matches?.("[data-tag-input]")) return;
-    const q = input.value.trim();
+    const q = input.value.trim().replace(/\s+/g, " ");
+    const fillOnly = input.hasAttribute("data-fill-only");   // chooses an existing tag; never creates one
     const ticket = ++pending;
     if (!q) { closeSuggestions(input); return; }
     await new Promise((r) => setTimeout(r, 120));   // wait for a pause in typing
     if (ticket !== pending) return;
     const params = new URLSearchParams({ q });
     if (input.dataset.work) params.set("work", input.dataset.work);
+    if (input.dataset.parentFor) params.set("parent_for", input.dataset.parentFor);
     let found = [];
     try {
       found = await (await fetch(`/tags/suggest?${params}`)).json();
     } catch (_) { /* no suggestions this time */ }
-    if (ticket !== pending) return;
+    if (ticket !== pending || document.activeElement !== input) return;
     const list = suggestBox(input);
     list.innerHTML = "";
-    const exact = found.some((s) => s.on_work || s.name.toLowerCase() === q.toLowerCase()
+    const exact = found.some((s) => s.name.toLowerCase() === q.toLowerCase()
       || (s.alias || "").toLowerCase() === q.toLowerCase());   // the typed text is already a tag: nothing to create
     found.forEach((s, i) => {
       const li = document.createElement("li");
       li.setAttribute("role", "option");
       li.id = `${list.id}-${i}`;
       // An alias match adds the tag by that alias, so the work shows e.g. "M/M (Boys' Love)".
-      li.dataset.name = s.alias || s.name;
+      // Choosing a parent fills in the tag's own name.
+      li.dataset.name = fillOnly ? s.name : s.alias || s.name;
       const dot = document.createElement("span");
       dot.className = "swatch";
       dot.style.setProperty("--cat", s.color);
@@ -318,13 +378,17 @@
       name.textContent = s.alias || s.name;
       const why = document.createElement("span");
       why.className = "why";
-      why.textContent = s.on_work ? "already on this work" : s.alias ? `aka ${s.name}`
+      why.textContent = s.on_work ? (s.alias ? `Already tagged as ${s.name}` : "Already tagged") : s.alias ? `aka ${s.name}`
         : s.parent_of ? `parent of ${s.parent_of}` : s.similar_to ? `often with ${s.similar_to}` : s.category;
-      if (s.on_work) li.dataset.onWork = "1";
+      if (s.on_work) {
+        li.dataset.onWork = s.id;
+        li.classList.add("on-work");
+      }
+      if ([s.name, s.alias || ""].some((n) => n.toLowerCase() === q.toLowerCase())) li.dataset.exact = "1";
       li.append(dot, name, why);
       list.appendChild(li);
     });
-    if (!exact) {
+    if (!exact && !fillOnly) {
       const li = document.createElement("li");
       li.setAttribute("role", "option");
       li.id = `${list.id}-new`;
@@ -333,8 +397,8 @@
       li.textContent = `Create “${q}” (Uncategorized)`;
       list.appendChild(li);
     }
-    list.hidden = false;
-    input.setAttribute("aria-expanded", "true");
+    list.hidden = list.children.length === 0;
+    input.setAttribute("aria-expanded", String(!list.hidden));
   });
   document.addEventListener("keydown", (e) => {
     const input = e.target;
@@ -347,9 +411,12 @@
       const next = e.key === "ArrowDown" ? Math.min(current + 1, items.length - 1) : Math.max(current - 1, 0);
       items.forEach((li, i) => li.setAttribute("aria-selected", String(i === next)));
       input.setAttribute("aria-activedescendant", items[next].id);
-    } else if (e.key === "Enter" && current >= 0 && !list.hidden) {
+    } else if (e.key === "Enter" && !list.hidden && !e.ctrlKey && !e.metaKey) {
+      // With none highlighted, a tag typed in full that's already on the work is pointed out instead of added.
+      const li = items[current] || items.find((i) => i.dataset.exact && i.dataset.onWork);
+      if (!li) return;
       e.preventDefault();
-      pick(input, items[current]);
+      pick(input, li);
     } else if (e.key === "Escape" && !list.hidden) {
       e.stopPropagation();
       closeSuggestions(input);
@@ -370,16 +437,90 @@
   document.querySelectorAll("form[data-tag-form]").forEach((form) => {
     const parent = form.querySelector("[data-parent-input]");
     const cw = form.querySelector('input[name="cw"]');
+    const cwNames = JSON.parse(form.dataset.cwNames).map((n) => n.toLowerCase());
     const before = parent.value.trim().toLowerCase();
     form.addEventListener("submit", (e) => {
       if (e.submitter && e.submitter.hasAttribute("formaction")) return;   // Delete tag
       const name = parent.value.trim();
       if (!name || name.toLowerCase() === before || cw.checked) return;
-      const isCw = Array.from(form.querySelectorAll("#parent-choices option[data-cw]"))
-        .some((o) => o.value.toLowerCase() === name.toLowerCase());
+      const isCw = cwNames.includes(name.toLowerCase());
       if (isCw && window.confirm(`${name} is a content warning. Mark ${form.dataset.tagName} as a content warning too?`)) {
         cw.checked = true;
       }
+    });
+  });
+
+  // Edit Tag: saved aliases. Rename and × only mark what should happen; saving the tag does it.
+  const aliasDialog = document.querySelector("[data-alias-dialog]");
+  document.querySelectorAll("[data-alias-row]").forEach((row) => {
+    const part = (name) => row.querySelector(`[data-alias-${name}]`);
+    const now = row.querySelector('[name="alias_now"]');
+    const remove = row.querySelector('[name="alias_remove"]');
+    const alias = row.dataset.alias;
+    const works = Number(row.dataset.works);
+    const tag = now.form.dataset.tagName;
+    const count = works === 1 ? "1 work" : `${works} works`;
+
+    const show = (status) => {
+      const renamed = now.value !== alias;
+      row.classList.toggle("removed", !!remove.value);
+      now.hidden = true;
+      part("label").hidden = false;
+      part("label").textContent = now.value;
+      part("rename").hidden = part("remove").hidden = part("show").parentElement.hidden = !!remove.value;
+      part("undo").hidden = !remove.value && !renamed;
+      part("status").textContent = status || (renamed ? `Renamed from ${alias} when saved${works ? `, on ${count}` : ""}.` : "");
+    };
+    const reset = () => { now.value = alias; remove.value = ""; show(); };
+    now.form.addEventListener("reset", () => setTimeout(reset));   // Cancel, once the boxes are back to their saved text
+
+    part("rename").addEventListener("click", () => {
+      part("label").hidden = part("rename").hidden = true;
+      now.hidden = false;
+      now.focus();
+      now.select();
+    });
+    const finish = () => {
+      if (now.hidden) return;
+      now.value = now.value.trim().replace(/\s+/g, " ") || alias;   // left blank: not renamed
+      show();
+    };
+    now.addEventListener("blur", finish);
+    now.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.ctrlKey || e.metaKey) return;
+      if (e.key === "Escape") now.value = alias;
+      if (e.key !== "Enter" && e.key !== "Escape") return;
+      e.preventDefault();
+      finish();
+      part("rename").focus();
+    });
+    part("undo").addEventListener("click", () => { reset(); part("rename").focus(); });
+
+    part("remove").addEventListener("click", () => {
+      const done = (choice) => {
+        now.value = alias;
+        remove.value = choice;
+        const what = { plain: `${count} will be tagged just ${tag}.`, child: `${alias} will be a tag of its own, inside ${tag}, on ${count}.`,
+                       untag: `${count} will lose the tag.` }[choice];
+        show(works ? `Removed when saved. ${what}` : "Removed when saved.");
+        part("undo").focus();
+      };
+      if (!works) { done("plain"); return; }
+      const them = works === 1 ? "it" : "them";
+      aliasDialog.querySelector("[data-question]").textContent =
+        `${count} ${works === 1 ? "is" : "are"} tagged ${alias} (${tag}). What should happen to ${them}?`;
+      const labels = { plain: `Tag ${them} just ${tag}`, child: `Make ${alias} its own tag, as a child of ${tag}`,
+                       untag: `Remove the tag from ${them}. Any reasons written for it are deleted.` };
+      aliasDialog.querySelectorAll('[name="works"]').forEach((radio) => {
+        radio.checked = radio.value === "plain";
+        radio.nextElementSibling.textContent = labels[radio.value];
+      });
+      aliasDialog.returnValue = "";
+      aliasDialog.onclose = () => {
+        if (aliasDialog.returnValue === "remove") done(aliasDialog.querySelector('[name="works"]:checked').value);
+        else part("remove").focus();
+      };
+      aliasDialog.showModal();
     });
   });
 

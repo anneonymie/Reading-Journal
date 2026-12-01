@@ -6,8 +6,10 @@ straight after the test; a test that leaves a file in it open fails.
 """
 import gc
 import io
+import json
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -713,11 +715,106 @@ def test_tag_added_by_alias():
     assert 'href="/?status=reading&amp;alias=Yaoi"' in lib and 'All <span class="count">1</span>' in lib
     assert "By Name" in a.client.get("/?alias=nothing-like-this").get_data(as_text=True)   # unknown: no filter
     # changing an alias's capitals keeps it on the work; removing it shows just the tag
-    aliases = tag_aliases(a, bl)
-    edit_tag(a, bl, alias=[x if x != "Yaoi" else "YAOI" for x in aliases])
+    edit_tag(a, bl, **alias_change("Yaoi", now="YAOI"))
     assert 'YAOI <span class="alias-of">' in box(by_alias)
-    edit_tag(a, bl, alias=[x for x in aliases if x != "Yaoi"])
+    edit_tag(a, bl, **alias_change("YAOI", remove="plain"))
     assert "alias-of" not in box(by_alias) and work_tag_names(a, by_alias) == ["Boys' Love"]
+
+def test_rename_alias():
+    a = App()
+    w1, w2 = a.add_work(title="One"), a.add_work(title="Two")
+    a.client.post(f"/works/{w1}/tags", data={"name": "yaoi"})
+    a.client.post(f"/works/{w2}/tags", data={"name": "slash"})
+    bl = tag_id(a, "Boys' Love")
+    shown = lambda w: a.one("SELECT alias FROM work_tag WHERE work_id = ?", (w,))
+    # the page lists each alias with its works, and only blank boxes add new ones
+    page = a.client.get(f"/tags/{bl}").get_data(as_text=True)
+    assert 'data-alias="Yaoi" data-works="1"' in page and 'data-alias="BL" data-works="0"' in page
+    assert re.findall(r'name="alias" value="([^"]*)"', page) == [""]
+    # a rename carries through to its works, and search finds the new name
+    edit_tag(a, bl, **alias_change("Yaoi", now="  Yaoii "))
+    assert shown(w1) == "Yaoii" and "Yaoi" not in tag_aliases(a, bl)
+    assert suggestions(a, "yaoii")[0]["alias"] == "Yaoii"
+    # removing one and adding another never moves works from one to the other
+    edit_tag(a, bl, **alias_change("Yaoii", remove="plain"), alias=["Something Else"])
+    assert shown(w1) is None and "Something Else" in tag_aliases(a, bl)
+    # renaming to another of its aliases combines the two; blank or unchanged does nothing
+    edit_tag(a, bl, **alias_change("Slash", now="m/m"))
+    assert shown(w2) == "M/M" and "Slash" not in tag_aliases(a, bl)
+    before = tag_aliases(a, bl)
+    edit_tag(a, bl, **alias_change("M/M", now="  "))
+    edit_tag(a, bl, **alias_change("Nobody's Alias", now="Odd"))
+    assert tag_aliases(a, bl) == before and shown(w2) == "M/M"
+    # two can swap names, and the works go with them
+    edit_tag(a, bl, alias_was=["M/M", "BL"], alias_now=["BL", "M/M"], alias_remove=["", ""])
+    assert shown(w2) == "BL" and tag_aliases(a, bl) == before
+    # another tag's name or alias is refused, and says why
+    r = edit_tag(a, bl, **alias_change("BL", now="Horror"))
+    assert "already a tag called “Horror”, so the alias “BL” wasn&#39;t renamed" in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    r = edit_tag(a, bl, **alias_change("BL", now="yuri"))
+    assert "already an alias of Girls&#39; Love, so the alias “BL” wasn&#39;t renamed" in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    assert shown(w2) == "BL"
+    # the tag and an alias can swap names; renaming an alias to the tag's own name combines them
+    edit_tag(a, bl, name="BL", **alias_change("BL", now="Boys' Love"))
+    assert a.one("SELECT name FROM tag WHERE id = ?", (bl,)) == "BL" and shown(w2) == "Boys' Love"
+    edit_tag(a, bl, **alias_change("Boys' Love", now="bl"))
+    assert shown(w2) is None and "Boys' Love" not in tag_aliases(a, bl) and work_tag_names(a, w2) == ["BL"]
+    # nothing is left of the in-between names
+    assert a.one("SELECT COUNT(*) FROM tag_alias WHERE alias GLOB '*' || char(10) || '*'") == 0
+
+def test_alias_show_on_works():
+    a = App()
+    w = a.add_work()
+    st = tag_id(a, "Sexual Assault")
+    box = lambda: a.client.get(f"/works/{w}").get_data(as_text=True).split('id="tags"')[1].split("</section>")[0]
+    page = a.client.get(f"/tags/{st}").get_data(as_text=True)
+    assert 'name="alias_show" value="Rape/Non-Con"' in page   # starter aliases start shown
+    edit_tag(a, st, alias=["NonCon"])
+    assert a.one("SELECT show_on_works FROM tag_alias WHERE alias = 'NonCon'") == 1   # new ones too
+    a.client.post(f"/works/{w}/tags", data={"name": "noncon"})
+    assert 'NonCon <span class="alias-of">(Sexual Assault)</span>' in box()
+    # unticked: the work shows just the tag, but still remembers the alias for the library filter
+    edit_tag(a, st, alias_was=["NonCon", "Rape/Non-Con"], alias_now=["NonCon", "Rape/Non-Con"],
+             alias_remove=["", ""], alias_show=["Rape/Non-Con"])
+    assert "alias-of" not in box() and ">Sexual Assault" in box()
+    assert a.one("SELECT alias FROM work_tag WHERE work_id = ?", (w,)) == "NonCon"
+    assert "Test Manga" in a.client.get("/?alias=noncon").get_data(as_text=True)
+    assert a.one("SELECT show_on_works FROM tag_alias WHERE alias = 'Rape/Non-Con'") == 1   # the ticked one stays
+    # a rename keeps the setting; ticking it again brings the alias back
+    edit_tag(a, st, alias_was=["NonCon"], alias_now=["Non-Con"], alias_remove=[""])
+    assert a.one("SELECT show_on_works FROM tag_alias WHERE alias = 'Non-Con'") == 0 and "alias-of" not in box()
+    edit_tag(a, st, alias_was=["Non-Con"], alias_now=["Non-Con"], alias_remove=[""], alias_show=["non-con"])
+    assert 'Non-Con <span class="alias-of">(Sexual Assault)</span>' in box()
+    # a form without the alias rows leaves the settings alone
+    edit_tag(a, st)
+    assert a.one("SELECT show_on_works FROM tag_alias WHERE alias = 'Non-Con'") == 1
+
+def test_remove_alias_works_choices():
+    a = App()
+    w1, w2, w3 = (a.add_work(title=t) for t in ("One", "Two", "Three"))
+    for w, name in ((w1, "danmei"), (w2, "danmei"), (w3, "yaoi")):
+        a.client.post(f"/works/{w}/tags", data={"name": name})
+    bl = tag_id(a, "Boys' Love")
+    cat = a.one("SELECT category_id FROM tag WHERE id = ?", (bl,))
+    a.client.post(f"/works/{w1}/tags/{bl}", data={"category": str(cat), "cw": "1", "reason": "the sword scene"})
+    # its own tag: a child in the same category, on the same works with their reasons and content warning
+    r = edit_tag(a, bl, cw="1", **alias_change("Danmei", remove="child"))
+    assert "Danmei is now a tag of its own, inside Boys&#39; Love." in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    danmei = tag_id(a, "Danmei")
+    assert a.one("SELECT parent_id || '|' || category_id FROM tag WHERE id = ?", (danmei,)) == f"{bl}|{cat}"
+    assert work_tag_names(a, w1) == ["Danmei"] and work_tag_names(a, w2) == ["Danmei"]
+    assert a.one("SELECT justification_md FROM work_tag WHERE work_id = ?", (w1,)) == "the sword scene"
+    assert a.one("SELECT COUNT(*) FROM cw_setting WHERE tag_id = ?", (danmei,)) == 1
+    assert "Danmei" not in tag_aliases(a, bl) and work_tag_names(a, w3) == ["Boys' Love"]   # others untouched
+    lib = a.client.get(f"/?tag={bl}").get_data(as_text=True)
+    assert all(f">{t}<" in lib for t in ("One", "Two", "Three"))   # the parent still finds them
+    # taken off its works, and only its works
+    a.client.post(f"/works/{w2}/tags", data={"name": "boys' love"})
+    edit_tag(a, bl, **alias_change("Yaoi", remove="untag"))
+    assert work_tag_names(a, w3) == [] and "Boys' Love" in work_tag_names(a, w2) and "Yaoi" not in tag_aliases(a, bl)
+    # the tag taking the alias's name at the same time: no child with the same name
+    edit_tag(a, bl, name="Slash", **alias_change("Slash", remove="child"))
+    assert a.one("SELECT COUNT(*) FROM tag WHERE name = 'Slash'") == 1 and tag_id(a, "Slash") == bl
 
 def test_tag_box_comes_back_on_its_own_for_the_script():
     a = App()
@@ -782,14 +879,18 @@ def test_tag_suggestions():
     assert yaoi["name"] == "Boys' Love" and yaoi["alias"] == "Yaoi"   # aliases find their tag, and say how
     assert names("hororr")[0] == "Horror"                        # a typo still finds it
     assert suggestions(a, "   ") == [] and len(suggestions(a, "a")) <= 8
-    # tags already on the work aren't suggested again
+    # tags already on the work still show, marked, after the others that match as well
     wid = a.add_work()
     a.client.post(f"/works/{wid}/tags", data={"name": "Romance"})
-    assert "Romance" not in names("rom", work=wid)
-    # typing its exact name or alias says it's already there, instead of offering to create it
+    found = {s["name"]: s.get("on_work", False) for s in suggestions(a, "rom", work=wid)}
+    assert found["Romance"] is True and found["Romantasy"] is False
+    assert list(found).index("Romantasy") < list(found).index("Romance")
+    assert "on_work" not in suggestions(a, "romance")[0]   # only when tagging that work
+    assert f'data-tag-id="{tag_id(a, "Romance")}"' in a.client.get(f"/works/{wid}").get_data(as_text=True)   # so it can be pointed out
+    # typing its exact name or alias puts it first
     a.client.post(f"/works/{wid}/tags", data={"name": "Cozy"})
     first = suggestions(a, "iyashikei", work=wid)[0]
-    assert first["name"] == "Cozy" and first["on_work"] is True
+    assert first["name"] == "Cozy" and first["on_work"] is True and first["alias"].lower() == "iyashikei"
     # once works share tags, tags often used with the best match follow it
     for title in ("One", "Two"):
         w = a.add_work(title=title)
@@ -807,7 +908,7 @@ def test_tags_page():
     a = App()
     page = a.client.get("/tags").get_data(as_text=True)
     assert "<h1>Tags</h1>" in page
-    heads = re.findall(r'<h2><span class="swatch" aria-hidden="true"></span>([^<]+?) <span', page)
+    heads = re.findall(r'<span class="swatch" aria-hidden="true"></span>([^<]+?) <span class="count">', page)
     assert heads == ["Genre", "Audience", "Relationships", "Mood", "Themes", "Plot", "Characters", "Setting", "Form",
                      "Original Language"]
     assert "<p>What happens: the premise and the hooks.</p>" in page   # each category's description
@@ -818,6 +919,8 @@ def test_tags_page():
     page = a.client.get("/tags").get_data(as_text=True)
     loose = page.split('id="uncategorized"')[1].split("</section>")[0]
     assert ">Tiny Dragons</a>" in loose
+    # every category has a drag handle except Uncategorized, which stays at the bottom
+    assert page.count('class="drag-handle"') == a.one("SELECT COUNT(*) FROM tag_category") and "drag-handle" not in loose
     mood = page.split(f'id="category-{a.one("SELECT id FROM tag_category WHERE name = ?", ("Mood",))}"')[1].split("</section>")[0]
     assert re.search(r'>Fluff</a> <span class="uses">1</span>', mood)   # how many works use it
 
@@ -869,7 +972,10 @@ def test_tag_page_edit_rename_and_delete():
     a.client.post(f"/tags/{tid}", data={"name": "Transported to Another World", "category": str(plot)})
     assert a.one("SELECT name FROM tag WHERE id = ?", (tid,)) == "Transported to Another World"
     assert a.one("SELECT COUNT(*) FROM tag_alias WHERE tag_id = ?", (tid,)) == 0
-    # deleting takes it off every work
+    # deleting says how many works it's on, and takes it off every one
+    page = a.client.get(f"/tags/{tid}").get_data(as_text=True)
+    assert "It will also be removed from 1 work." in page and "Works with this tag" in page
+    assert "Make this tag a Content Warning" in page
     a.client.post(f"/tags/{tid}/delete")
     assert a.one("SELECT COUNT(*) FROM tag WHERE id = ?", (tid,)) == 0 and work_tag_names(a, wid) == []
     assert a.client.get(f"/tags/{tid}").status_code == 404
@@ -880,6 +986,11 @@ def edit_tag(a, tid, **fields):
             "category": str(a.one("SELECT category_id FROM tag WHERE id = ?", (tid,)) or "")}
     data.update(fields)
     return a.client.post(f"/tags/{tid}", data=data)
+
+def alias_change(alias, now=None, remove="", show=True):
+    """What Edit Tag sends for one saved alias that's renamed or removed. A ticked box sends its alias."""
+    return {"alias_was": [alias], "alias_now": [alias if now is None else now], "alias_remove": [remove],
+            "alias_show": [alias] if show else []}
 
 def tag_aliases(a, tid):
     conn = a.db()
@@ -898,10 +1009,12 @@ def test_tag_other_names():
     edit_tag(a, tid, alias=["  Odd   Fellows ", "", "odd fellows", "weird little guys", "Gremlins"])
     assert tag_aliases(a, tid) == ["Gremlins", "Odd Fellows"]
     assert suggestions(a, "gremlins")[0]["name"] == "Weird Little Guys"   # an alias finds its tag
-    # leaving one out removes it; another tag's alias is refused
-    r = a.client.post(f"/tags/{tid}", data={"name": "Weird Little Guys", "alias": ["Gremlins", "yaoi"]},
+    # new ones only add; its own are ignored and another tag's alias is refused
+    r = a.client.post(f"/tags/{tid}", data={"name": "Weird Little Guys", "alias": ["gremlins", "yaoi"]},
                       follow_redirects=True)
     assert "“yaoi” is already an alias of Boys&#39; Love" in r.get_data(as_text=True)
+    assert tag_aliases(a, tid) == ["Gremlins", "Odd Fellows"]
+    edit_tag(a, tid, **alias_change("Odd Fellows", remove="plain"))
     assert tag_aliases(a, tid) == ["Gremlins"] and a.one("SELECT t.name FROM tag_alias a JOIN tag t ON t.id = a.tag_id WHERE alias = 'yaoi'") == "Boys' Love"
     # a form without the boxes leaves aliass alone
     edit_tag(a, tid)
@@ -918,14 +1031,18 @@ def test_tag_parent():
     a.client.post(f"/tags/{ch}", data={"name": "Child", "alias": ["Kiddo"]})
     edit_tag(a, a.one("SELECT id FROM tag WHERE name = 'Romance'"), parent="kiddo")   # by alias
     assert a.one("SELECT parent_id FROM tag WHERE name = 'Romance'") == ch
-    # the tag page offers every tag but itself and those inside it
-    choices = re.findall(r'<option value="([^"]+)"', a.client.get(f"/tags/{p}").get_data(as_text=True).split('id="parent-choices"')[1].split("</datalist>")[0])
-    assert "Grandparent" in choices and "Parent" not in choices and "Child" not in choices and "Romance" not in choices
-    assert 'value="Horror" data-cw' in a.client.get(f"/tags/{p}").get_data(as_text=True)   # CWs marked, for the question
+    # the Parent tag box suggests any tag but itself and those inside it
+    offered = lambda q: [s["name"] for s in a.client.get("/tags/suggest", query_string={"q": q, "parent_for": p}).get_json()]
+    assert offered("grandparent") == ["Grandparent"]          # no parents or similar tags added
+    assert "Parent" not in offered("parent") and "Child" not in offered("child") and "Romance" not in offered("romance")
+    page = a.client.get(f"/tags/{p}").get_data(as_text=True)
+    assert f'data-parent-for="{p}"' in page and '<label for="parent-input">Parent tag</label>' in page
+    cw_names = json.loads(re.search(r"data-cw-names='([^']*)'", page).group(1))
+    assert "Horror" in cw_names and "Romance" not in cw_names   # for the question about marking it as a CW too
     # a loop or an unknown name changes nothing, and says why
     r = edit_tag(a, gp, parent="Child")
     assert a.one("SELECT parent_id FROM tag WHERE id = ?", (gp,)) is None
-    assert "can&#39;t go inside itself or a tag inside it" in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "can&#39;t go inside itself or a tag inside it, so the parent tag wasn&#39;t changed" in a.client.get(r.headers["Location"]).get_data(as_text=True)
     r = edit_tag(a, ch, parent="Nope Not A Tag")
     assert a.one("SELECT parent_id FROM tag WHERE id = ?", (ch,)) == p
     assert "no tag called “Nope Not A Tag”" in a.client.get(r.headers["Location"]).get_data(as_text=True)
@@ -1538,6 +1655,31 @@ def test_upgrade_from_v6_journal_adds_alias_on_works():
         conn.close()
         new_conn.close()
 
+def test_upgrade_from_v7_journal_adds_alias_setting_and_capitals():
+    def old_data(conn):
+        conn.execute("INSERT INTO work(id, title, format_code) VALUES (1, 'One', 'manga')")
+        conn.execute("INSERT INTO tag(id, name) VALUES (901, 'Boys'' Love')")
+        conn.execute("INSERT INTO tag_alias(alias, tag_id) VALUES ('Yaoi', 901)")
+        conn.execute("INSERT INTO work_tag(work_id, tag_id, alias) VALUES (1, 901, 'Yaoi')")
+        conn.execute("UPDATE tag SET name = 'sexual assault (renamed)' WHERE name = 'Sexual assault'")
+    a = App(old_schema="schema_v7.sql", before=old_data)
+    assert a.one("PRAGMA user_version") == V and len(backups(a)) == 1
+    assert a.one("SELECT show_on_works FROM tag_alias WHERE alias = 'Yaoi'") == 1   # shown, as before
+    assert 'Yaoi <span class="alias-of">' in a.client.get("/works/1").get_data(as_text=True)
+    # the default CW gets its capitals; one renamed by hand is left as it is
+    assert a.one("SELECT COUNT(*) FROM tag WHERE name = 'Explicit Sex' COLLATE BINARY") == 1
+    assert a.one("SELECT COUNT(*) FROM tag WHERE name = 'sexual assault (renamed)' COLLATE BINARY") == 1
+    objects = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2"
+    columns = "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('tag_alias')"
+    fresh = App()
+    conn, new_conn = a.db(), fresh.db()
+    try:
+        assert conn.execute(objects).fetchall() == new_conn.execute(objects).fetchall()
+        assert conn.execute(columns).fetchall() == new_conn.execute(columns).fetchall()
+    finally:
+        conn.close()
+        new_conn.close()
+
 def test_starter_tags_in_new_journal():
     a = App()
     cats = a.one("SELECT group_concat(name, ', ') FROM (SELECT name FROM tag_category ORDER BY position)")
@@ -1559,6 +1701,98 @@ def test_starter_tags_in_new_journal():
         conn.rollback()
     finally:
         conn.close()
+
+def test_starter_files_are_consistent():
+    """The checks a hand-edited spreadsheet needs: known packs and categories, parents that exist, no clashing names."""
+    import csv
+    with open(dbmod.STARTER_TAGS_PATH, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        assert reader.fieldnames == dbmod.TAG_COLUMNS
+        rows = [r for r in reader if r["Tag"].strip()]
+    categories, _ = dbmod.read_starter_files()
+    assert all(re.fullmatch(r"#[0-9a-f]{6}", c["color"]) for c in categories)
+    known = {c["name"] for c in categories}
+    pack_of = {}
+    for r in rows:
+        name = r["Tag"].strip()
+        assert r["Pack"] in dbmod.STARTER_PACKS, (name, r["Pack"])
+        assert r["Category"] in known, (name, r["Category"])
+        assert r["CW"].strip().lower() in ("", "yes"), (name, r["CW"])
+        assert ";" not in name and name == " ".join(name.split()), name
+        pack_of.setdefault(name.casefold(), set()).add(r["Pack"])
+    owner = {}
+    for r in rows:
+        for alias in dbmod.split_names(r["Aliases"]) + dbmod.split_names(r["Aliases not shown on works"]):
+            assert alias.casefold() not in pack_of, f"{alias} is a tag and an alias"
+            assert owner.setdefault(alias.casefold(), r["Tag"].casefold()) == r["Tag"].casefold(), f"{alias} is on two tags"
+    parent = {}
+    for r in rows:
+        if r["Parent"].strip():
+            p = r["Parent"].strip().casefold()
+            assert p in pack_of, f"{r['Tag']}'s parent {r['Parent']} isn't a tag"
+            parent[r["Tag"].casefold()] = p
+    for name in parent:   # no loops
+        seen, at = set(), name
+        while at in parent:
+            assert at not in seen, f"{name} is inside itself"
+            seen.add(at)
+            at = parent[at]
+
+def test_starter_packs_load_only_what_is_picked():
+    import csv
+    folder = Path(tempfile.mkdtemp())
+    try:
+        with open(folder / "cats.csv", "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Category", "Color", "Description"])
+            w.writerows([["Genre", "#B4532A", "What kind"], ["Leads", "#374db9", "One lead"], ["Unused", "#000000", ""]])
+        with open(folder / "tags.csv", "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(dbmod.TAG_COLUMNS)
+            w.writerows([["General", "Genre", "Mafia Story", "", "", "Mob Story", "Mafiya", "Works featuring the *mafia*.", "a page"],
+                         ["18+ Romance", "Leads", "Possessive Behavior", "", "", "", "", "", ""],
+                         ["BL", "Leads", "Possessive Top", "Possessive Behavior", "yes", "Possessive Seme", "", "", ""],
+                         ["GL", "Leads", "Possessive Top", "Possessive Behavior", "yes", "Possessive Tachi", "", "", ""]])
+        def journal(packs):
+            conn = sqlite3.connect(":memory:")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.executescript(dbmod.SCHEMA_PATH.read_text(encoding="utf-8"))
+            dbmod.add_starter_tags(conn, *dbmod.read_starter_files(folder / "tags.csv", folder / "cats.csv", packs))
+            return conn
+        # General is always included, even when only add-ons are picked
+        cats, tags = dbmod.read_starter_files(folder / "tags.csv", folder / "cats.csv", {"BL"})
+        assert {t["name"] for t in tags} == {"Possessive Top"}   # read_starter_files takes the packs as given
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.executescript(dbmod.SCHEMA_PATH.read_text(encoding="utf-8"))
+            real = dbmod.read_starter_files
+            dbmod.read_starter_files = lambda packs: real(folder / "tags.csv", folder / "cats.csv", packs)
+            try:
+                dbmod.load_starter_tags(conn, packs={"BL"})
+            finally:
+                dbmod.read_starter_files = real
+            assert conn.execute("SELECT COUNT(*) FROM tag WHERE name IN ('Mafia Story', 'Possessive Top')").fetchone()[0] == 2
+        finally:
+            conn.close()
+        conn = journal({"General", "BL", "GL"})
+        try:
+            q = lambda sql: conn.execute(sql).fetchall()
+            assert q("SELECT name, color FROM tag_category ORDER BY position") == [("Genre", "#b4532a"), ("Leads", "#374db9")]   # only categories in use
+            assert q("SELECT description_md FROM tag WHERE name = 'Mafia Story'") == [("Works featuring the *mafia*.",)]
+            assert sorted(q("SELECT alias, show_on_works FROM tag_alias")) == [("Mafiya", 0), ("Mob Story", 1), ("Possessive Seme", 1), ("Possessive Tachi", 1)]
+            assert q("SELECT parent_id, id IN (SELECT tag_id FROM cw_setting) FROM tag WHERE name = 'Possessive Top'") == [(None, 1)]   # its parent's pack wasn't picked
+            assert q("SELECT COUNT(*) FROM tag WHERE name = 'Possessive Behavior'") == [(0,)]
+        finally:
+            conn.close()
+        conn = journal({"General", "18+ Romance", "BL"})
+        try:
+            assert conn.execute("SELECT p.name FROM tag t JOIN tag p ON p.id = t.parent_id WHERE t.name = 'Possessive Top'").fetchall() == [("Possessive Behavior",)]
+            assert conn.execute("SELECT COUNT(*) FROM tag_alias WHERE alias = 'Possessive Tachi'").fetchone()[0] == 0
+        finally:
+            conn.close()
+    finally:
+        shutil.rmtree(folder)
 
 def test_up_to_date_database_not_backed_up():
     a = App()

@@ -50,7 +50,8 @@ def lookups():
 def get_work_or_404(work_id):
     row = db().execute(
         """SELECT w.*, f.label AS format_label, u.abbrev AS unit_abbrev, u.plural AS unit_plural,
-                  i.file_path AS cover_path, cs.status_code, s.label AS status_label
+                  i.file_path AS cover_path, cs.status_code, cs.changed_at AS status_changed_at,
+                  s.label AS status_label
            FROM work w
            JOIN format f ON f.code = w.format_code
            JOIN progress_unit u ON u.code = w.length_unit
@@ -494,7 +495,8 @@ def render_work(work_id, composer=None, errors=None, status=200):
                            publishers=work_publishers(work_id), work_sources=work_sources(work_id),
                            entries=entries, images=images,
                            tags=work_tags(work_id), reasons=work_tag_reasons(work_id),
-                           shown_as=work_tag_aliases(work_id), categories=categories(),
+                           shown_as=work_tag_aliases(work_id), categories=categories(), cw_names=cw_tag_names(),
+                           open_tag=request.args.get("open_tag", type=int),
                            completions=completions["completions"] if completions else 0,
                            composer=composer, errors=errors or [], **lookups()), status
 
@@ -605,12 +607,19 @@ def entry_create(work_id):
         errors.append("Write something, add an image or record your progress.")
     if errors:
         return render_work(work_id, composer=composer, errors=errors, status=400)
+    posted_at = posted_at or now_utc()
+    # Logging progress on a TBR or Paused work means reading has started again. An entry dated
+    # before the latest status change leaves the status alone.
+    resume = (progress is not None and work["status_code"] in ("tbr", "paused")
+              and posted_at >= work["status_changed_at"])
     c = db()
     try:
         with c:
+            if resume:
+                add_status_change(c, work_id, work["status_code"], "reading", when=posted_at)
             entry_id = c.execute(
                 """INSERT INTO journal_entry(work_id, body_md, posted_at, progress_value, progress_unit)
-                   VALUES (?, ?, coalesce(?, strftime('%Y-%m-%dT%H:%M:%SZ','now')), ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?)""",
                 (work_id, body or None, posted_at, progress,
                  work["length_unit"] if progress is not None else None),
             ).lastrowid
@@ -712,10 +721,16 @@ def entry_edit(entry_id):
 @bp.post("/entries/<int:entry_id>/delete")
 def entry_delete(entry_id):
     entry = get_entry_or_404(entry_id)
+    back = url_for(".work_page", work_id=entry["work_id"]) + "#latest"
+    if entry["kind"] == "status" and db().execute(
+            "SELECT COUNT(*) FROM journal_entry WHERE work_id = ? AND kind = 'status'",
+            (entry["work_id"],)).fetchone()[0] == 1:
+        flash("A work always has a status, so its only status change can't be deleted. Change the status instead.")
+        return redirect(back)
     with db() as c:
-        c.execute("DELETE FROM journal_entry WHERE id = ?", (entry_id,))
-    flash("Entry deleted.")
-    return redirect(url_for(".work_page", work_id=entry["work_id"]) + "#latest")
+        c.execute("DELETE FROM journal_entry WHERE id = ?", (entry_id,))   # a status change is undone by a trigger
+    flash("Status change deleted." if entry["kind"] == "status" else "Entry deleted.")
+    return redirect(back)
 
 
 # ------------------------------------------------------------------ tags
@@ -724,11 +739,17 @@ UNCATEGORIZED_COLOR = "#808080"
 MAX_TAG_NAME = 100
 HEX_COLOR = re.compile(r"#[0-9a-f]{6}")
 # One tag with everything a chip needs: its category's name and color, and whether it's a CW.
+# is_cw: a CW of its own or through a linked tag above it (cw_from names that tag); own_cw: of its own;
+# cw_link: its 🔗 link passes its CW to every tag inside it.
 TAG_SELECT = """SELECT t.id, t.name, t.description_md, t.category_id, t.parent_id,
                        coalesce(c.name, 'Uncategorized') AS category_name,
                        coalesce(c.color, '#808080') AS color, c.position AS category_position,
-                       EXISTS (SELECT 1 FROM cw_setting WHERE tag_id = t.id) AS is_cw
-                FROM tag t LEFT JOIN tag_category c ON c.id = t.category_id"""
+                       cw.tag_id IS NOT NULL AS is_cw, own.tag_id IS NOT NULL AS own_cw,
+                       coalesce(own.link_children, 0) AS cw_link,
+                       (SELECT name FROM tag WHERE id = cw.linked_from) AS cw_from, cw.linked_from AS cw_from_id
+                FROM tag t LEFT JOIN tag_category c ON c.id = t.category_id
+                LEFT JOIN cw_setting own ON own.tag_id = t.id
+                LEFT JOIN tag_cw cw ON cw.tag_id = t.id"""
 CATEGORY_ORDER = "c.position IS NULL, c.position, t.name COLLATE NOCASE"   # uncategorized last
 # Works with the tag ? itself or any tag inside it, at any depth (for the library filter).
 TAGGED_OR_INSIDE = """w.id IN (SELECT wt.work_id FROM work_tag wt
@@ -803,14 +824,21 @@ def suggest_tags(query, exclude=(), on_work=(), extras=True, limit=8):
                       "category": tag["category_name"], "rank": rank})
         if tag_id in on_work:
             found[-1]["on_work"] = True
-    found.sort(key=lambda s: (s["rank"], s.get("on_work", False), len(s["name"]), s["name"].casefold()))
+    # Among equally good matches, a tag's own name comes before an alias.
+    found.sort(key=lambda s: (s["rank"], s["alias"] is not None, s.get("on_work", False),
+                              len(s["name"]), s["name"].casefold()))
+    # An alias match offers the tag's own name first, then the alias (typing Nonc: Non-Consent, then
+    # NonCon aka Non-Consent). Choosing a parent fills in the tag's name either way, so it gets just one.
+    if extras:
+        found = [pair for s in found for pair in ([dict(s, alias=None), s] if s["alias"] else [s])]
     found = found[:limit]
     # The best match's parent comes straight after it (typing Danmei: Danmei, then Boys' Love).
     parent_id = tags[found[0]["id"]]["parent_id"] if found and extras else None
     if parent_id and parent_id not in exclude and parent_id not in on_work:
         parent = tags[parent_id]
         found = [s for s in found if s["id"] != parent_id]
-        found.insert(1, {"id": parent_id, "name": parent["name"], "color": parent["color"], "alias": None,
+        after = 2 if len(found) > 1 and found[1]["id"] == found[0]["id"] else 1   # after the tag's alias too
+        found.insert(after, {"id": parent_id, "name": parent["name"], "color": parent["color"], "alias": None,
                          "category": parent["category_name"], "parent_of": found[0]["name"]})   # the tag's own name, even if an alias matched
         found = found[:limit]
     if found and extras and len(found) < limit:
@@ -844,8 +872,19 @@ def tags_suggest():
 
 
 def work_tags(work_id):
-    return db().execute(f"""{TAG_SELECT} JOIN work_tag wt ON wt.tag_id = t.id AND wt.work_id = ?
-                            ORDER BY {CATEGORY_ORDER}""", (work_id,)).fetchall()
+    return db().execute(f"""SELECT x.*, p.name AS parent_name FROM ({TAG_SELECT}
+                                JOIN work_tag wt ON wt.tag_id = t.id AND wt.work_id = ? ORDER BY {CATEGORY_ORDER}) x
+                            LEFT JOIN tag p ON p.id = x.parent_id""", (work_id,)).fetchall()
+
+
+def cw_tag_names():
+    """Every name of a CW tag that doesn't pass its CW down (no 🔗 link on it or above it): choosing one
+    as a parent asks whether to make the tag a CW too. Inside a linked tag it becomes one anyway."""
+    asks = """SELECT tag_id FROM tag_cw WHERE tag_id NOT IN (
+                  SELECT ta.tag_id FROM tag_ancestor ta
+                  JOIN cw_setting cs ON cs.tag_id = ta.ancestor_id AND cs.link_children = 1)"""
+    return [r[0] for r in db().execute(f"""SELECT name FROM tag WHERE id IN ({asks})
+                                           UNION ALL SELECT alias FROM tag_alias WHERE tag_id IN ({asks})""")]
 
 
 def work_tag_reasons(work_id):
@@ -862,18 +901,22 @@ def work_tag_aliases(work_id):
         (work_id,))}
 
 
-def after_work_tags(work_id):
-    """The browser's script asks for just the tags box back; without it, return to the page."""
+def after_work_tags(work_id, open_tag=None):
+    """The browser's script asks for just the tags box back; without it, return to the page.
+    open_tag: a tag just created on this work, whose pop-up opens so it can be set up."""
     if request.headers.get("X-Partial"):
         return render_template("_work_tags.html", work=get_work_or_404(work_id), tags=work_tags(work_id),
                                reasons=work_tag_reasons(work_id), shown_as=work_tag_aliases(work_id),
-                               categories=categories())
-    return redirect(url_for(".work_page", work_id=work_id) + "#tags")
+                               categories=categories(), cw_names=cw_tag_names(), open_tag=open_tag)
+    return redirect(url_for(".work_page", work_id=work_id, **({"open_tag": open_tag} if open_tag else {})) + "#tags")
 
 
-def set_cw(c, tag_id, on):
+def set_cw(c, tag_id, on, link=None):
+    """A tag's own CW. link (Edit Tag only) turns its 🔗 link on or off; a tag that isn't a CW has none."""
     if on:
         c.execute("INSERT OR IGNORE INTO cw_setting(tag_id) VALUES (?)", (tag_id,))
+        if link is not None:
+            c.execute("UPDATE cw_setting SET link_children = ? WHERE tag_id = ?", (int(link), tag_id))
     else:
         c.execute("DELETE FROM cw_setting WHERE tag_id = ?", (tag_id,))
 
@@ -889,25 +932,32 @@ def read_category_id(raw):
 def work_tag_add(work_id):
     get_work_or_404(work_id)
     name = clean_tag_name(request.form.get("name"))
+    created = None
     if name:
         with db() as c:
-            tag_id = find_or_create_tag(c, name)
+            tag_id = find_tag(name)
+            if tag_id is None:
+                tag_id = created = c.execute("INSERT INTO tag(name) VALUES (?)", (name,)).lastrowid
             # Typed as an alias: the work remembers it, and shows e.g. "M/M (Boys' Love)".
             alias = find_alias(name)
             c.execute("INSERT OR IGNORE INTO work_tag(work_id, tag_id, alias) VALUES (?, ?, ?)",
                       (work_id, tag_id, alias["alias"] if alias else None))
-    return after_work_tags(work_id)
+    return after_work_tags(work_id, open_tag=created)
 
 
 @bp.post("/works/<int:work_id>/tags/<int:tag_id>")
 def work_tag_update(work_id, tag_id):
-    """The pop-up on a tag: the tag's category and CW (shared by every work), and this work's reason."""
+    """The pop-up on a tag: this work's reason and, for an Uncategorized tag, the tag's category,
+    parent tag and CW (shared by every work)."""
     get_work_or_404(work_id)
-    get_tag_or_404(tag_id)
+    tag = get_tag_or_404(tag_id)
     reason = (request.form.get("reason") or "").strip() or None
     with db() as c:
-        c.execute("UPDATE tag SET category_id = ? WHERE id = ?", (read_category_id(request.form.get("category")), tag_id))
-        set_cw(c, tag_id, request.form.get("cw") == "1")
+        if "category" in request.form:
+            c.execute("UPDATE tag SET category_id = ? WHERE id = ?", (read_category_id(request.form.get("category")), tag_id))
+            set_cw(c, tag_id, request.form.get("cw") == "1")
+        if "parent" in request.form:
+            c.execute("UPDATE tag SET parent_id = ? WHERE id = ?", (read_parent(c, tag), tag_id))
         c.execute("UPDATE work_tag SET justification_md = ? WHERE work_id = ? AND tag_id = ?", (reason, work_id, tag_id))
     return after_work_tags(work_id)
 
@@ -945,9 +995,8 @@ def tag_create():
     return redirect(url_for(".tag_page", tag_id=tag_id))
 
 
-@bp.get("/tags/<int:tag_id>")
-def tag_page(tag_id):
-    tag = get_tag_or_404(tag_id)
+def tag_works(tag_id):
+    """What the "Works with this tag" box needs."""
     c = db()
     works = c.execute("""SELECT w.id, w.title, i.file_path AS cover_path, f.label AS format_label, wt.justification_md,
                                 a.alias
@@ -956,37 +1005,103 @@ def tag_page(tag_id):
                          JOIN format f ON f.code = w.format_code
                          LEFT JOIN image i ON i.id = w.cover_image_id
                          WHERE wt.tag_id = ? ORDER BY w.title COLLATE NOCASE""", (tag_id,)).fetchall()
+    has_children = bool(c.execute("SELECT 1 FROM tag WHERE parent_id = ?", (tag_id,)).fetchone())
+    library_count = c.execute(f"SELECT COUNT(*) FROM work w WHERE {TAGGED_OR_INSIDE}", (tag_id,)).fetchone()[0]
+    return {"works": works, "has_children": has_children, "library_count": library_count}
+
+
+def suggest_works(query, exclude=(), limit=8):
+    """Works whose title or alternate title matches: starting with the text first, then a word
+    starting with it, then containing it anywhere."""
+    q = " ".join(query.split()).casefold()
+    if not q:
+        return []
+    best = {}
+    rows =db().execute("""SELECT w.id, w.title AS term, w.title, f.label AS format_label, 0 AS is_alt
+                           FROM work w JOIN format f ON f.code = w.format_code
+                           UNION ALL
+                           SELECT w.id, a.title, w.title, f.label, 1 FROM work_alt_title a
+                           JOIN work w ON w.id = a.work_id JOIN format f ON f.code = w.format_code""").fetchall()
+    for r in rows:
+        if r["id"] in exclude:
+            continue
+        t = r["term"].casefold()
+        if t.startswith(q):
+            rank = 0
+        elif any(w.startswith(q) for w in re.split(r"[\s/\-:]+", t)):
+            rank = 1
+        elif q in t:
+            rank = 2
+        else:
+            continue
+        key = (rank, r["is_alt"])
+        if r["id"] not in best or key < best[r["id"]][0]:
+            best[r["id"]] = (key, {"id": r["id"], "title": r["title"], "format": r["format_label"],
+                                   "alt": r["term"] if r["is_alt"] else None})
+    found = sorted(best.values(), key=lambda b: (b[0], b[1]["title"].casefold()))
+    return [s for _, s in found[:limit]]
+
+
+@bp.get("/works/suggest")
+def works_suggest():
+    tag = request.args.get("not_tag", "")
+    exclude = {r[0] for r in db().execute("SELECT work_id FROM work_tag WHERE tag_id = ?", (int(tag),))} if tag.isdigit() else ()
+    return jsonify(suggest_works(request.args.get("q", ""), exclude=exclude))
+
+
+@bp.post("/tags/<int:tag_id>/works")
+def tag_work_add(tag_id):
+    """Tag a work from the tag's page: picked from the suggestions, or typed as its exact title."""
+    get_tag_or_404(tag_id)
+    raw = request.form.get("work_id", "")
+    work = None
+    if raw.isdigit():
+        work = db().execute("SELECT id FROM work WHERE id = ?", (int(raw),)).fetchone()
+    elif request.form.get("title", "").strip():
+        title = " ".join(request.form["title"].split())
+        work = db().execute("""SELECT id FROM work WHERE title = ? COLLATE NOCASE
+                               UNION ALL SELECT work_id FROM work_alt_title WHERE title = ? COLLATE NOCASE LIMIT 1""",
+                            (title, title)).fetchone()
+        if work is None and not request.headers.get("X-Partial"):
+            flash(f"There's no work called “{title}”.")
+    if work:
+        with db() as c:
+            c.execute("INSERT OR IGNORE INTO work_tag(work_id, tag_id) VALUES (?, ?)", (work[0], tag_id))
+    if request.headers.get("X-Partial"):
+        return render_template("_tag_works.html", tag=get_tag_or_404(tag_id), **tag_works(tag_id))
+    return redirect(url_for(".tag_page", tag_id=tag_id) + "#tag-works")
+
+
+@bp.get("/tags/<int:tag_id>")
+def tag_page(tag_id):
+    tag = get_tag_or_404(tag_id)
+    c = db()
     aliases = c.execute("""SELECT a.alias, a.show_on_works,
                                   (SELECT COUNT(*) FROM work_tag wt WHERE wt.alias = a.alias) AS works
                            FROM tag_alias a WHERE a.tag_id = ? ORDER BY a.alias COLLATE NOCASE""", (tag_id,)).fetchall()
     parent = get_tag_or_404(tag["parent_id"]) if tag["parent_id"] else None
     children = c.execute(f"{TAG_SELECT} WHERE t.parent_id = ? ORDER BY t.name COLLATE NOCASE", (tag_id,)).fetchall()
-    # The tags "Apply CW to all its children" would change: inside it at any depth, not CWs yet.
-    not_cw_inside = [r[0] for r in c.execute(
-        """SELECT t.name FROM tag_ancestor ta JOIN tag t ON t.id = ta.tag_id
-           WHERE ta.ancestor_id = ? AND ta.depth > 0 AND t.id NOT IN (SELECT tag_id FROM cw_setting)
-           ORDER BY t.name COLLATE NOCASE""", (tag_id,))]
-    # Every name of a CW tag: choosing one as the parent asks whether to make this tag a CW too.
-    cw_names = [r[0] for r in c.execute("""SELECT name FROM tag WHERE id IN (SELECT tag_id FROM cw_setting)
-                                           UNION ALL SELECT alias FROM tag_alias WHERE tag_id IN (SELECT tag_id FROM cw_setting)""")]
-    library_count = c.execute(f"SELECT COUNT(*) FROM work w WHERE {TAGGED_OR_INSIDE}", (tag_id,)).fetchone()[0]
-    return render_template("tag.html", tag=tag, works=works, aliases=aliases, parent=parent,
-                           children=children, not_cw_inside=not_cw_inside, cw_names=cw_names,
-                           library_count=library_count, categories=categories())
+    # How many tags, at any depth, the 🔗 link reaches.
+    inside = c.execute("SELECT COUNT(*) FROM tag_ancestor WHERE ancestor_id = ? AND depth > 0", (tag_id,)).fetchone()[0]
+    return render_template("tag.html", tag=tag, aliases=aliases, parent=parent,
+                           children=children, inside=inside, cw_names=cw_tag_names(),
+                           categories=categories(), **tag_works(tag_id))
 
 
-def read_parent(tag):
-    """The tag named in the Parent tag box (a name or alias), or None when it's blank.
-    An unknown name, or one that would loop, keeps the current parent and says why."""
+def read_parent(c, tag):
+    """The tag named in the Parent tag box (a name or alias), or None when it's blank. A name that
+    isn't a tag yet becomes one, uncategorized. One that would loop keeps the current parent and says why."""
     raw = clean_tag_name(request.form.get("parent"))
     if not raw:
         return None
+    # A pop-up saved in the background has no page to show a message on.
+    note = (lambda msg: None) if request.headers.get("X-Partial") else flash
     parent_id = find_tag(raw)
     if parent_id is None:
-        flash(f"There's no tag called “{raw}”, so the parent tag wasn't changed.")
-        return tag["parent_id"]
-    if db().execute("SELECT 1 FROM tag_ancestor WHERE tag_id = ? AND ancestor_id = ?", (parent_id, tag["id"])).fetchone():
-        flash(f"{tag['name']} can't go inside itself or a tag inside it, so the parent tag wasn't changed.")
+        note(f"Created the tag {raw}, with {tag['name']} inside it.")
+        return c.execute("INSERT INTO tag(name) VALUES (?)", (raw,)).lastrowid
+    if c.execute("SELECT 1 FROM tag_ancestor WHERE tag_id = ? AND ancestor_id = ?", (parent_id, tag["id"])).fetchone():
+        note(f"{tag['name']} can't go inside itself or a tag inside it, so the parent tag wasn't changed.")
         return tag["parent_id"]
     return parent_id
 
@@ -1078,12 +1193,12 @@ def tag_update(tag_id):
     if other and other != tag_id:
         flash(f"There's already a tag or alias called “{name}”, so the name wasn't changed.")
         name = tag["name"]
-    parent_id = read_parent(tag) if "parent" in request.form else tag["parent_id"]
     category_id = read_category_id(request.form.get("category"))
     renames, removals, shows = read_alias_changes(tag)
     to_merge = []
     with db() as c:
-        set_cw(c, tag_id, request.form.get("cw") == "1")
+        parent_id = read_parent(c, tag) if "parent" in request.form else tag["parent_id"]
+        set_cw(c, tag_id, request.form.get("cw") == "1", link=request.form.get("cw_link") == "1")
         c.executemany("UPDATE tag_alias SET show_on_works = ? WHERE alias = ?", [(on, a) for a, on in shows])
         for alias, works in removals:
             remove_alias(c, tag_id, name, category_id, alias, works)
@@ -1145,8 +1260,8 @@ def merge_tag(c, target_id, other_id):
     moving = c.execute("SELECT work_id, justification_md, alias FROM work_tag WHERE tag_id = ?", (other_id,)).fetchall()
     c.execute("INSERT OR IGNORE INTO image_tag(image_id, tag_id) SELECT image_id, ? FROM image_tag WHERE tag_id = ?",
               (target_id, other_id))
-    c.execute("INSERT OR IGNORE INTO cw_setting(tag_id, blur, badge) SELECT ?, blur, badge FROM cw_setting WHERE tag_id = ?",
-              (target_id, other_id))
+    c.execute("""INSERT OR IGNORE INTO cw_setting(tag_id, blur, badge, link_children)
+                 SELECT ?, blur, badge, link_children FROM cw_setting WHERE tag_id = ?""", (target_id, other_id))
     c.execute("UPDATE tag SET description_md = coalesce(description_md, ?), category_id = coalesce(category_id, ?) WHERE id = ?",
               (other["description_md"], other["category_id"], target_id))
     # Nesting: the target takes the other's place if it was inside it, and the other's children move
@@ -1176,19 +1291,6 @@ def tag_merge(tag_id):
             merge_tag(c, tag_id, t["id"])
     if others:
         flash(f"Merged {', '.join(t['name'] for t in others)} into {tag['name']}.")
-    return redirect(url_for(".tag_page", tag_id=tag_id))
-
-
-@bp.post("/tags/<int:tag_id>/cw-children")
-def tag_cw_children(tag_id):
-    """Mark every tag inside a CW tag, at any depth, as a CW too, with the parent's blur and badge."""
-    tag = get_tag_or_404(tag_id)
-    if tag["is_cw"]:
-        with db() as c:
-            n = c.execute("""INSERT OR IGNORE INTO cw_setting(tag_id, blur, badge)
-                             SELECT ta.tag_id, cs.blur, cs.badge FROM tag_ancestor ta JOIN cw_setting cs ON cs.tag_id = ?
-                             WHERE ta.ancestor_id = ? AND ta.depth > 0""", (tag_id, tag_id)).rowcount
-        flash(f"Marked {n} {'tag' if n == 1 else 'tags'} inside {tag['name']} as content warnings.")
     return redirect(url_for(".tag_page", tag_id=tag_id))
 
 

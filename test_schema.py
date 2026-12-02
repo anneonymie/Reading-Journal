@@ -201,14 +201,55 @@ def test_timestamp_format_enforced():
         assert rejects(db, "INSERT INTO status_event(work_id, status_code, changed_at) VALUES (1, 'tbr', ?)", (bad,)), bad
         assert rejects(db, "INSERT INTO journal_entry(work_id, posted_at) VALUES (1, ?)", (bad,)), bad
 
-def test_status_entry_is_only_a_log():
+def add_status(db, event_id, status, when, work_id=1):
+    db.execute("INSERT INTO status_event(id, work_id, status_code, changed_at) VALUES (?, ?, ?, ?)",
+               (event_id, work_id, status, when))
+    return add_entry(db, work_id=work_id, body=None, kind="status", status_event_id=event_id,
+                     status_to=status, posted_at=when)
+
+def test_deleting_status_entry_undoes_the_change():
     db = new_db()
-    db.execute("INSERT INTO status_event(id, work_id, status_code) VALUES (1, 1, 'reading')")
-    db.execute("INSERT INTO status_event(id, work_id, status_code, changed_at) VALUES (2, 1, 'completed', '2099-01-01T00:00:00Z')")
-    e = add_entry(db, body=None, kind="status", status_event_id=2, status_from="reading", status_to="completed")
+    add_status(db, 1, "tbr", "2026-01-01T00:00:00Z")
+    add_status(db, 2, "reading", "2026-02-01T00:00:00Z")
+    e = add_status(db, 3, "completed", "2026-03-01T00:00:00Z")
+    add_entry(db, body="a note")
     db.execute("DELETE FROM journal_entry WHERE id = ?", (e,))
-    assert one(db, "SELECT status_code FROM work_current_status WHERE work_id = 1") == "completed"
+    assert one(db, "SELECT status_code FROM work_current_status WHERE work_id = 1") == "reading"
+    assert one(db, "SELECT completions FROM work_completion_count WHERE work_id = 1") is None
     assert one(db, "SELECT COUNT(*) FROM status_event") == 2
+    db.execute("DELETE FROM journal_entry WHERE body_md = 'a note'")   # a note leaves the history alone
+    assert one(db, "SELECT COUNT(*) FROM status_event") == 2
+
+def test_status_entries_name_the_status_before_them():
+    db = new_db()
+    first = add_status(db, 1, "tbr", "2026-01-01T00:00:00Z")
+    middle = add_status(db, 2, "reading", "2026-02-01T00:00:00Z")
+    last = add_status(db, 3, "paused", "2026-03-01T00:00:00Z")
+    db.execute("UPDATE journal_entry SET status_from = 'dropped'")   # stale, as an old snapshot could be
+    db.execute("DELETE FROM journal_entry WHERE id = ?", (middle,))
+    froms = lambda: db.execute("SELECT id, status_from FROM journal_entry ORDER BY posted_at, id").fetchall()
+    assert froms() == [(first, None), (last, "tbr")]
+    db.execute("DELETE FROM journal_entry WHERE id = ?", (first,))   # the earliest one left becomes "Added as"
+    assert froms() == [(last, None)]
+
+def test_moving_status_entry_moves_the_change():
+    db = new_db()
+    add_status(db, 1, "tbr", "2026-01-01T00:00:00Z")
+    add_status(db, 2, "reading", "2026-02-01T00:00:00Z")
+    e = add_status(db, 3, "paused", "2026-03-01T00:00:00Z")
+    db.execute("UPDATE journal_entry SET posted_at = '2026-01-15T00:00:00Z' WHERE id = ?", (e,))
+    assert one(db, "SELECT changed_at FROM status_event WHERE id = 3") == "2026-01-15T00:00:00Z"
+    assert one(db, "SELECT status_code FROM work_current_status WHERE work_id = 1") == "reading"
+    assert db.execute("SELECT status_from, status_to FROM journal_entry ORDER BY posted_at, id").fetchall() == [
+        (None, "tbr"), ("tbr", "paused"), ("paused", "reading")]
+
+def test_deleting_work_with_status_history():
+    db = new_db()
+    add_status(db, 1, "tbr", "2026-01-01T00:00:00Z")
+    add_status(db, 2, "reading", "2026-02-01T00:00:00Z")
+    add_status(db, 3, "reading", "2026-02-01T00:00:00Z", work_id=2)
+    db.execute("DELETE FROM work WHERE id = 1")
+    assert one(db, "SELECT COUNT(*) FROM status_event") == 1 and one(db, "SELECT COUNT(*) FROM journal_entry") == 1
 
 def test_deleting_status_history_keeps_entry():
     db = new_db()
@@ -355,6 +396,27 @@ def test_cw_for_images_and_works_comes_from_their_own_tags_only():
     db.execute("UPDATE cw_setting SET blur = 0")
     assert one(db, "SELECT blur FROM image_cw WHERE image_id = 1") == 0
 
+def test_cw_link_reaches_every_tag_inside():
+    db = new_db()
+    db.execute("INSERT INTO tag(id, name) VALUES (60, 'Top')")
+    db.execute("INSERT INTO tag(id, name, parent_id) VALUES (61, 'Middle', 60), (62, 'Bottom', 61), (63, 'Side', 60)")
+    db.execute("INSERT INTO image(id, file_path, sha256, mime_type) VALUES (1, 'images/a.png', 'h', 'image/png')")
+    db.execute("INSERT INTO image_tag VALUES (1, 62)")
+    inside = lambda: db.execute("SELECT tag_id, blur, badge, linked_from FROM tag_cw WHERE tag_id BETWEEN 60 AND 63 ORDER BY tag_id").fetchall()
+    db.execute("INSERT INTO cw_setting(tag_id, blur, badge) VALUES (60, 0, 1)")
+    assert inside() == [(60, 0, 1, None)]   # no link: only itself
+    db.execute("UPDATE cw_setting SET link_children = 1 WHERE tag_id = 60")
+    assert inside() == [(60, 0, 1, None), (61, 0, 1, 60), (62, 0, 1, 60), (63, 0, 1, 60)]
+    assert db.execute("SELECT blur, badge FROM image_cw WHERE image_id = 1").fetchall() == [(0, 1)]
+    # the nearest linked tag above gives the settings; a tag's own CW keeps its own
+    db.execute("INSERT INTO cw_setting(tag_id, blur, badge, link_children) VALUES (61, 1, 0, 1), (63, 1, 1, 0)")
+    assert inside() == [(60, 0, 1, None), (61, 1, 0, None), (62, 1, 0, 61), (63, 1, 1, None)]
+    # turning the links off takes back only what they gave
+    db.execute("UPDATE cw_setting SET link_children = 0")
+    assert inside() == [(60, 0, 1, None), (61, 1, 0, None), (63, 1, 1, None)]
+    assert db.execute("SELECT * FROM image_cw").fetchall() == []
+    assert rejects(db, "UPDATE cw_setting SET link_children = 2")
+
 def test_untagged_image_has_no_cw():
     db = new_db()
     db.execute("INSERT INTO tag(id, name) VALUES (10, 'Pretty')")
@@ -428,7 +490,7 @@ def test_integrity():
     db = new_db()
     assert one(db, "PRAGMA integrity_check") == "ok"
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert one(db, "PRAGMA user_version") == 8
+    assert one(db, "PRAGMA user_version") == 10
 
 
 if __name__ == "__main__":

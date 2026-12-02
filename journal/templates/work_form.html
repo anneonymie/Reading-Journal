@@ -121,12 +121,13 @@
       <div class="date-parts">
         <input name="{{ prefix }}_year" value="{{ form[prefix ~ '_year'] }}" type="number" min="1000" max="2999"
                placeholder="Year" aria-label="{{ label }} year">
-        <select name="{{ prefix }}_month" aria-label="{{ label }} month">
+        {# Typing a month's number (4 or 04) picks it, as does typing its name. #}
+        <select name="{{ prefix }}_month" aria-label="{{ label }} month" data-month>
           <option value="">Month (optional)</option>
           {% for name in ["January", "February", "March", "April", "May", "June", "July", "August",
                           "September", "October", "November", "December"] %}
             {% set m = "%02d"|format(loop.index) %}
-            <option value="{{ m }}" {% if form[prefix ~ '_month'] == m %}selected{% endif %}>{{ name }}</option>
+            <option value="{{ m }}" {% if form[prefix ~ '_month'] == m %}selected{% endif %}>{{ m }} {{ name }}</option>
           {% endfor %}
         </select>
       </div>

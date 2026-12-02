@@ -53,6 +53,13 @@ class App:
     def db(self):
         return connect(self.app.config["DB_PATH"])
 
+    def db_rows(self, sql, args=()):
+        conn = self.db()
+        try:
+            return conn.execute(sql, args).fetchall()
+        finally:
+            conn.close()
+
     def one(self, sql, args=()):
         conn = self.db()
         try:
@@ -221,7 +228,7 @@ def test_publication_dates_from_year_and_month():
     wid = a.add_work(pub_start_year="2019", pub_start_month="04", pub_end_year="2023")
     assert work_dates(a, wid) == ("2019-04", "2023")
     form = a.client.get(f"/works/{wid}/edit").get_data(as_text=True)
-    assert 'name="pub_start_year" value="2019"' in form and '<option value="04" selected>April' in form
+    assert 'name="pub_start_year" value="2019"' in form and '<option value="04" selected>04 April' in form
     # Started April 2019, Ended 2019 is fine: only the year is known for the end
     a.client.post(f"/works/{wid}/edit", data={"title": "T", "format_code": "manga", "pub_start_year": "2019",
                   "pub_start_month": "04", "pub_end_year": "2019"}, content_type="multipart/form-data")
@@ -734,7 +741,7 @@ def test_rename_alias():
     # a rename carries through to its works, and search finds the new name
     edit_tag(a, bl, **alias_change("Yaoi", now="  Yaoii "))
     assert shown(w1) == "Yaoii" and "Yaoi" not in tag_aliases(a, bl)
-    assert suggestions(a, "yaoii")[0]["alias"] == "Yaoii"
+    assert suggestions(a, "yaoii")[1]["alias"] == "Yaoii"
     # removing one and adding another never moves works from one to the other
     edit_tag(a, bl, **alias_change("Yaoii", remove="plain"), alias=["Something Else"])
     assert shown(w1) is None and "Something Else" in tag_aliases(a, bl)
@@ -833,7 +840,7 @@ def test_work_page_lists_cws_apart_from_other_tags():
     box = page.split('id="tags"')[1].split("</section>")[0]
     cws, cloud = box.split('class="tag-cloud"')
     assert "Content warnings" in cws and ">Horror" in cws and "Fluff" not in cws
-    assert ">Fluff" in cloud and ">Uncharted" in cloud and "Horror" not in cloud
+    assert ">Fluff" in cloud and ">Uncharted" in cloud and ">Horror" not in cloud
     assert cloud.index(">Fluff") < cloud.index(">Uncharted")   # grouped by category, uncategorized last
     assert f'style="--cat: {a.one("SELECT color FROM tag_category WHERE name = ?", ("Mood",))}"' in cloud
 
@@ -858,6 +865,34 @@ def test_tag_popup_sets_category_cw_and_reason():
     assert a.one("SELECT COUNT(*) FROM cw_setting WHERE tag_id = ?", (tid,)) == 0
     assert a.one("SELECT justification_md FROM work_tag WHERE work_id = ? AND tag_id = ?", (wid, tid)) is None
 
+def tag_popup(page, tid):
+    return page.split(f'data-tag-id="{tid}"')[1].split("</details>")[0]
+
+def test_tag_popup_depends_on_category():
+    a = App()
+    wid = a.add_work()
+    # creating a tag on a work opens its pop-up, with category, parent tag and CW
+    r = a.client.post(f"/works/{wid}/tags", data={"name": "Tiny Dragons"}, headers={"X-Partial": "1"})
+    tid = tag_id(a, "Tiny Dragons")
+    box = r.get_data(as_text=True)
+    assert re.search(r'<details class="tag-edit" data-tag-popup\s+open>\s*<summary[^>]*data-tag-id="%d"' % tid, box)
+    assert 'name="category"' in tag_popup(box, tid) and 'name="parent"' in tag_popup(box, tid)
+    a.client.post(f"/works/{wid}/tags", data={"name": "Fluff"})   # an existing tag doesn't open anything
+    box = a.client.post(f"/works/{wid}/tags", data={"name": "Fluff"}, headers={"X-Partial": "1"}).get_data(as_text=True)
+    assert " open>" not in box
+    # a categorized tag's pop-up has just the reason, Edit Tag and Remove
+    fluff = tag_popup(box, tag_id(a, "Fluff"))
+    assert 'name="category"' not in fluff and 'name="cw"' not in fluff and 'name="reason"' in fluff
+    assert f'href="/tags/{tag_id(a, "Fluff")}#edit">Edit Tag' in fluff and "Remove from this work" in fluff
+    # saving just a reason leaves the tag's category and CW alone
+    mood = a.one("SELECT category_id FROM tag WHERE name = 'Fluff'")
+    a.client.post(f"/works/{wid}/tags/{tag_id(a, 'Fluff')}", data={"reason": "so soft"})
+    assert a.one("SELECT category_id FROM tag WHERE name = 'Fluff'") == mood
+    # the new tag's pop-up sets its parent too, creating a parent that isn't there yet
+    a.client.post(f"/works/{wid}/tags/{tid}", data={"category": "", "parent": "Small Creatures", "reason": ""},
+                  headers={"X-Partial": "1"})
+    assert a.one("SELECT p.name FROM tag t JOIN tag p ON p.id = t.parent_id WHERE t.id = ?", (tid,)) == "Small Creatures"
+
 def test_remove_tag_from_work():
     a = App()
     wid = a.add_work()
@@ -875,9 +910,19 @@ def test_tag_suggestions():
     assert names("romance")[0] == "Romance"                     # exact match first
     assert names("rom")[:2] == ["Romance", "Romantasy"]         # then names starting with it, shortest first
     assert "Dark Romance" in names("rom")                       # then words starting with it
-    yaoi = suggestions(a, "yaoi")[0]
-    assert yaoi["name"] == "Boys' Love" and yaoi["alias"] == "Yaoi"   # aliases find their tag, and say how
+    # an alias finds its tag: the tag's own name first, then the alias
+    assert [(s["name"], s["alias"]) for s in suggestions(a, "yao")[:2]] == [("Boys' Love", None), ("Boys' Love", "Yaoi")]
     assert names("hororr")[0] == "Horror"                        # a typo still finds it
+    # among equally good matches, a tag's own name comes before an alias of another tag
+    conn = a.db()
+    try:
+        with conn:
+            conn.execute("INSERT INTO tag(name) VALUES ('Zebra Stripes')")
+            conn.execute("INSERT INTO tag_alias(alias, tag_id) VALUES ('Zeb', (SELECT id FROM tag WHERE name = 'Romance'))")
+    finally:
+        conn.close()
+    assert [(s["name"], s["alias"]) for s in suggestions(a, "ze")[:3]] == [
+        ("Zebra Stripes", None), ("Romance", None), ("Romance", "Zeb")]
     assert suggestions(a, "   ") == [] and len(suggestions(a, "a")) <= 8
     # tags already on the work still show, marked, after the others that match as well
     wid = a.add_work()
@@ -889,8 +934,20 @@ def test_tag_suggestions():
     assert f'data-tag-id="{tag_id(a, "Romance")}"' in a.client.get(f"/works/{wid}").get_data(as_text=True)   # so it can be pointed out
     # typing its exact name or alias puts it first
     a.client.post(f"/works/{wid}/tags", data={"name": "Cozy"})
-    first = suggestions(a, "iyashikei", work=wid)[0]
-    assert first["name"] == "Cozy" and first["on_work"] is True and first["alias"].lower() == "iyashikei"
+    first, second = suggestions(a, "iyashikei", work=wid)[:2]
+    assert first["name"] == "Cozy" and first["on_work"] is True and first["alias"] is None
+    assert second["name"] == "Cozy" and second["on_work"] is True and second["alias"].lower() == "iyashikei"
+    # with a parent, it follows the alias rather than splitting the pair
+    conn = a.db()
+    try:
+        with conn:
+            conn.execute("INSERT INTO tag(name, parent_id) VALUES ('Quokka Kingdom', (SELECT id FROM tag WHERE name = 'Romance'))")
+            conn.execute("INSERT INTO tag_alias(alias, tag_id) VALUES ('Qk', (SELECT id FROM tag WHERE name = 'Quokka Kingdom'))")
+    finally:
+        conn.close()
+    found = suggestions(a, "qk")
+    assert [(s["name"], s["alias"]) for s in found[:3]] == [
+        ("Quokka Kingdom", None), ("Quokka Kingdom", "Qk"), ("Romance", None)] and found[2]["parent_of"] == "Quokka Kingdom"
     # once works share tags, tags often used with the best match follow it
     for title in ("One", "Two"):
         w = a.add_work(title=title)
@@ -980,6 +1037,37 @@ def test_tag_page_edit_rename_and_delete():
     assert a.one("SELECT COUNT(*) FROM tag WHERE id = ?", (tid,)) == 0 and work_tag_names(a, wid) == []
     assert a.client.get(f"/tags/{tid}").status_code == 404
 
+def test_tag_page_adds_works_by_typing():
+    a = App()
+    lantern = a.add_work(title="Lantern", alt_title=["Ranta"])
+    a.add_work(title="Lanterns at Dusk")
+    other = a.add_work(title="Other")
+    fluff = tag_id(a, "Fluff")
+    a.client.post(f"/works/{other}/tags", data={"name": "Fluff"})
+    found = lambda q: [(w["title"], w["alt"]) for w in a.client.get("/works/suggest", query_string={"q": q, "not_tag": fluff}).get_json()]
+    assert found("lant") == [("Lantern", None), ("Lanterns at Dusk", None)]   # title start, shortest first
+    assert found("ranta") == [("Lantern", "Ranta")]                           # alternate titles too
+    assert found("other") == []                                                # works that already have the tag are left out
+    page = a.client.get(f"/tags/{fluff}").get_data(as_text=True)
+    assert "data-work-input" in page and "No description yet" not in page
+    # picked from the suggestions: the list comes back with the work in it
+    box = a.client.post(f"/tags/{fluff}/works", data={"work_id": str(lantern), "title": "Lantern"},
+                        headers={"X-Partial": "1"}).get_data(as_text=True)
+    assert 'id="tag-works"' in box and ">Lantern</a>" in box
+    assert a.one("SELECT COUNT(*) FROM work_tag WHERE tag_id = ?", (fluff,)) == 2
+    # typed in full without picking (no script): the exact title or alternate title, any capitals
+    a.client.post(f"/tags/{fluff}/works", data={"work_id": "", "title": "lanterns at dusk"})
+    assert a.one("SELECT COUNT(*) FROM work_tag WHERE tag_id = ?", (fluff,)) == 3
+    r = a.client.post(f"/tags/{fluff}/works", data={"work_id": "", "title": "Nope"}, follow_redirects=True)
+    assert "There&#39;s no work called “Nope”." in r.get_data(as_text=True)
+    r.close()
+
+def test_work_page_jump_buttons():
+    a = App()
+    wid = a.add_work()
+    page = a.client.get(f"/works/{wid}").get_data(as_text=True)
+    assert 'href="#journal-heading"' in page and 'href="#composer"' in page and "data-jump hidden" in page
+
 def edit_tag(a, tid, **fields):
     """Post the tag page's Edit form, keeping the current name and category unless given."""
     data = {"name": a.one("SELECT name FROM tag WHERE id = ?", (tid,)),
@@ -1039,13 +1127,17 @@ def test_tag_parent():
     assert f'data-parent-for="{p}"' in page and '<label for="parent-input">Parent tag</label>' in page
     cw_names = json.loads(re.search(r"data-cw-names='([^']*)'", page).group(1))
     assert "Horror" in cw_names and "Romance" not in cw_names   # for the question about marking it as a CW too
-    # a loop or an unknown name changes nothing, and says why
+    assert "data-allow-new" in page   # offers to create a tag that isn't there yet
+    # a loop changes nothing, and says why
     r = edit_tag(a, gp, parent="Child")
     assert a.one("SELECT parent_id FROM tag WHERE id = ?", (gp,)) is None
     assert "can&#39;t go inside itself or a tag inside it, so the parent tag wasn&#39;t changed" in a.client.get(r.headers["Location"]).get_data(as_text=True)
-    r = edit_tag(a, ch, parent="Nope Not A Tag")
-    assert a.one("SELECT parent_id FROM tag WHERE id = ?", (ch,)) == p
-    assert "no tag called “Nope Not A Tag”" in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    # a name that isn't a tag yet becomes one, uncategorized, with this tag inside it
+    r = edit_tag(a, ch, parent="Brand New Parent")
+    new = tag_id(a, "Brand New Parent")
+    assert a.one("SELECT parent_id FROM tag WHERE id = ?", (ch,)) == new
+    assert a.one("SELECT category_id FROM tag WHERE id = ?", (new,)) is None
+    assert "Created the tag Brand New Parent, with Child inside it." in a.client.get(r.headers["Location"]).get_data(as_text=True)
     # blank takes it out
     edit_tag(a, ch, parent="")
     assert a.one("SELECT parent_id FROM tag WHERE id = ?", (ch,)) is None
@@ -1103,32 +1195,40 @@ def test_merge_tag_that_contains_the_target():
     r = a.client.get(f"/tags/{bottom}/merge?other={bottom}&other=999")
     assert r.status_code == 302 and r.headers["Location"].endswith(f"/tags/{bottom}")
 
-def test_apply_cw_to_children():
+def test_cw_link_passes_cw_to_tags_inside():
     a = App()
-    names = ["Parent CW"] + [f"Kid {i:02}" for i in range(12)] + ["Grandkid"]
-    for name in names:
+    for name in ("Parent CW", "Kid", "Own Kid", "Grandkid"):
         a.client.post("/tags", data={"name": name})
-    parent = tag_id(a, "Parent CW")
-    for i in range(12):
-        edit_tag(a, tag_id(a, f"Kid {i:02}"), parent="Parent CW")
-    edit_tag(a, tag_id(a, "Grandkid"), parent="Kid 00")
-    a.client.post(f"/tags/{tag_id(a, 'Kid 05')}", data={"name": "Kid 05", "cw": "1"})
-    assert "Apply CW to all its children" not in a.client.get(f"/tags/{parent}").get_data(as_text=True)   # not a CW itself
+    parent, kid, own, grand = (tag_id(a, n) for n in ("Parent CW", "Kid", "Own Kid", "Grandkid"))
+    edit_tag(a, kid, parent="Parent CW")
+    edit_tag(a, own, parent="Parent CW", cw="1")   # a CW of its own
+    edit_tag(a, grand, parent="Kid")
+    wid = a.add_work()
+    a.client.post(f"/works/{wid}/tags", data={"name": "Grandkid"})
+    cws = lambda: {r for (r,) in a.db_rows("SELECT t.name FROM tag_cw c JOIN tag t ON t.id = c.tag_id WHERE t.name IN ('Parent CW', 'Kid', 'Own Kid', 'Grandkid')")}
+    # a CW without the link passes nothing down, and the tags inside are asked about instead
     edit_tag(a, parent, cw="1")
-    kids_cw = "SELECT COUNT(*) FROM cw_setting WHERE tag_id IN (SELECT id FROM tag WHERE name GLOB 'Kid [0-9]*' OR name = 'Grandkid')"
-    assert a.one(kids_cw) == 1   # nothing inherited
+    assert cws() == {"Parent CW", "Own Kid"} and a.one("SELECT COUNT(*) FROM work_cw") == 0
+    assert "Parent CW" in json.loads(re.search(r"data-cw-names='([^']*)'", a.client.get(f"/tags/{kid}").get_data(as_text=True)).group(1))
+    # with the link on, every tag inside it at any depth is a CW, with the linked tag's blur and badge
+    edit_tag(a, parent, cw="1", cw_link="1")
+    assert cws() == {"Parent CW", "Kid", "Own Kid", "Grandkid"}
+    assert a.one("SELECT cw_tags FROM work_cw WHERE work_id = ?", (wid,)) == "Grandkid"
+    assert a.one("SELECT linked_from FROM tag_cw WHERE tag_id = ?", (grand,)) == parent
+    assert a.one("SELECT linked_from FROM tag_cw WHERE tag_id = ?", (own,)) is None   # its own CW
+    assert a.one("SELECT COUNT(*) FROM cw_setting WHERE tag_id IN (?, ?)", (kid, grand)) == 0   # nothing copied
     page = a.client.get(f"/tags/{parent}").get_data(as_text=True)
-    confirm = re.search(r'class="cw-children"\s+data-confirm="([^"]*)"', page).group(1)
-    assert confirm.startswith("Mark 12 tags inside Parent CW as content warnings?")   # Kid 05 already is
-    assert "Grandkid, Kid 00, Kid 01" in confirm and "Kid 09, and 2 more" in confirm   # first 10, then how many more
-    r = a.client.post(f"/tags/{parent}/cw-children", follow_redirects=True)
-    assert "Marked 12 tags inside Parent CW as content warnings." in r.get_data(as_text=True)
-    assert a.one(kids_cw) == 13
-    assert "Apply CW to all its children" not in a.client.get(f"/tags/{parent}").get_data(as_text=True)   # nothing left to do
-    # a tag that isn't a CW can't hand one down
-    plain = tag_id(a, "Isekai")
-    a.client.post(f"/tags/{plain}/cw-children")
-    assert a.one("SELECT COUNT(*) FROM cw_setting WHERE tag_id = ?", (tag_id(a, "Otome Isekai"),)) == 0
+    assert "🔗 Every tag inside it is a content warning too (3 tags)." in page and "Apply CW" not in page
+    grand_page = a.client.get(f"/tags/{grand}").get_data(as_text=True)
+    assert f'(from <a href="/tags/{parent}">Parent CW</a> 🔗)' in grand_page
+    assert "Parent CW" not in json.loads(re.search(r"data-cw-names='([^']*)'", grand_page).group(1))   # no need to ask
+    assert '<span class="cw-label">Content warnings</span>' in a.client.get(f"/works/{wid}").get_data(as_text=True)
+    # turning it off takes back only what the link gave
+    edit_tag(a, parent, cw="1")
+    assert cws() == {"Parent CW", "Own Kid"} and a.one("SELECT COUNT(*) FROM work_cw") == 0
+    # the link belongs to the CW: unticking the CW drops both, and a tag that isn't a CW can't link
+    edit_tag(a, parent, cw_link="1")
+    assert a.one("SELECT COUNT(*) FROM cw_setting WHERE tag_id = ?", (parent,)) == 0 and cws() == {"Own Kid"}
 
 def test_library_filter_includes_tags_inside():
     a = App()
@@ -1266,13 +1366,72 @@ def test_back_to_tbr_without_progress_no_prompt():
     a.client.post(f"/works/{wid}/status", data={"status": "paused", "reset": "yes"})
     assert a.one("SELECT progress_current FROM work WHERE id = ?", (wid,)) == 5
 
-def test_deleting_status_entry_keeps_status():
+def current_status(a, wid):
+    return a.one("SELECT status_code FROM work_current_status WHERE work_id = ?", (wid,))
+
+def test_deleting_status_entry_undoes_it():
     a = App()
-    wid = a.add_work(status="reading")
+    wid = a.add_work(status="reading", length_total="10")
+    a.client.post(f"/works/{wid}/status", data={"status": "completed"})
+    assert a.one("SELECT completions FROM work_completion_count WHERE work_id = ?", (wid,)) == 1
+    eid = a.one("SELECT id FROM journal_entry WHERE status_to = 'completed'")
+    with a.client.post(f"/entries/{eid}/delete", follow_redirects=True) as r:
+        assert "Status change deleted." in r.get_data(as_text=True)
+    assert current_status(a, wid) == "reading"
+    assert a.one("SELECT completions FROM work_completion_count WHERE work_id = ?", (wid,)) is None
+    assert a.one("SELECT progress_current FROM work WHERE id = ?", (wid,)) == 10   # progress stays
+
+def test_only_status_entry_cannot_be_deleted():
+    a = App()
+    wid = a.add_work(status="tbr")
+    eid = a.one("SELECT id FROM journal_entry WHERE work_id = ?", (wid,))
+    with a.client.post(f"/entries/{eid}/delete", follow_redirects=True) as r:
+        assert "A work always has a status" in r.get_data(as_text=True)
+    assert current_status(a, wid) == "tbr" and a.one("SELECT COUNT(*) FROM journal_entry") == 1
+
+def test_moving_status_entry_date_moves_the_change():
+    a = App()
+    wid = a.add_work(status="tbr")
+    a.client.post(f"/works/{wid}/status", data={"status": "paused"})
     a.client.post(f"/works/{wid}/status", data={"status": "dropped"})
-    eid = a.one("SELECT id FROM journal_entry WHERE status_to = 'dropped'")
-    a.client.post(f"/entries/{eid}/delete")
-    assert a.one("SELECT status_code FROM work_current_status WHERE work_id = ?", (wid,)) == "dropped"
+    eid = a.one("SELECT id FROM journal_entry WHERE status_to = 'paused'")
+    a.client.post(f"/entries/{eid}/edit", data={"body": "", "posted_at": "2099-01-01T00:00:00Z"},
+                  content_type="multipart/form-data")
+    assert current_status(a, wid) == "paused"
+    assert a.one("SELECT status_from FROM journal_entry WHERE id = ?", (eid,)) == "dropped"
+
+def test_logging_progress_resumes_reading():
+    for start in ("tbr", "paused"):
+        a = App()
+        wid = a.add_work(status=start)
+        a.post_entry(wid, body="started", progress="1")
+        assert current_status(a, wid) == "reading", start
+        rows = a.db()
+        try:   # the status change comes just before the entry, with the same date
+            feed = rows.execute("SELECT kind, status_from, status_to, posted_at FROM journal_entry "
+                                "WHERE work_id = ? ORDER BY posted_at, id", (wid,)).fetchall()
+        finally:
+            rows.close()
+        assert [tuple(f)[:3] for f in feed[-2:]] == [("status", start, "reading"), ("note", None, None)]
+        assert feed[-1]["posted_at"] == feed[-2]["posted_at"]
+        cleanup()
+
+def test_logging_progress_leaves_other_statuses_alone():
+    a = App()
+    for status in ("completed", "dropped", "reading"):
+        wid = a.add_work(status=status)
+        a.post_entry(wid, body="more", progress="1")
+        assert current_status(a, wid) == status
+    wid = a.add_work(status="tbr")
+    a.post_entry(wid, body="just thinking about it")   # no progress, no change
+    assert current_status(a, wid) == "tbr"
+
+def test_backdated_progress_entry_leaves_status_alone():
+    a = App()
+    wid = a.add_work(status="paused")
+    a.post_entry(wid, body="from before the pause", progress="3", posted_at="2020-01-01T00:00:00Z")
+    assert current_status(a, wid) == "paused"
+    assert a.one("SELECT COUNT(*) FROM journal_entry WHERE work_id = ? AND kind = 'status'", (wid,)) == 1
 
 def test_manual_progress_can_go_down_or_clear():
     a = App()
@@ -1676,6 +1835,76 @@ def test_upgrade_from_v7_journal_adds_alias_setting_and_capitals():
     try:
         assert conn.execute(objects).fetchall() == new_conn.execute(objects).fetchall()
         assert conn.execute(columns).fetchall() == new_conn.execute(columns).fetchall()
+    finally:
+        conn.close()
+        new_conn.close()
+
+def test_upgrade_from_v8_journal_links_status_entries():
+    def old_data(conn):
+        conn.execute("INSERT INTO work(id, title, format_code) VALUES (1, 'One', 'manga')")
+        conn.executemany("INSERT INTO status_event(id, work_id, status_code, changed_at) VALUES (?, 1, ?, ?)",
+                         [(1, "tbr", "2026-01-01T00:00:00Z"), (2, "reading", "2026-02-01T00:00:00Z"),
+                          (3, "completed", "2026-03-01T00:00:00Z"), (4, "reading", "2026-04-01T00:00:00Z")])
+        add = """INSERT INTO journal_entry(work_id, kind, posted_at, status_event_id, status_from, status_to)
+                 VALUES (1, 'status', ?, ?, ?, ?)"""
+        conn.execute(add, ("2026-01-01T00:00:00Z", 1, None, "tbr"))
+        conn.execute(add, ("2026-02-01T00:00:00Z", 2, "tbr", "reading"))
+        # the Completed entry was deleted under the old rules, so the change still counted
+        conn.execute(add, ("2026-05-01T00:00:00Z", 4, "completed", "reading"))   # its date was edited later
+    a = App(old_schema="schema_v8.sql", before=old_data)
+    assert a.one("PRAGMA user_version") == V and len(backups(a)) == 1
+    conn = a.db()
+    try:
+        feed = [tuple(r) for r in conn.execute("SELECT status_event_id, status_from, status_to, posted_at FROM journal_entry "
+                                               "ORDER BY posted_at, id")]
+        assert feed == [(1, None, "tbr", "2026-01-01T00:00:00Z"), (2, "tbr", "reading", "2026-02-01T00:00:00Z"),
+                        (3, "reading", "completed", "2026-03-01T00:00:00Z"), (4, "completed", "reading", "2026-05-01T00:00:00Z")]
+        assert conn.execute("SELECT changed_at FROM status_event WHERE id = 4").fetchone()[0] == "2026-05-01T00:00:00Z"
+    finally:
+        conn.close()
+    # the returned Completed entry can now be deleted, and that undoes it
+    eid = a.one("SELECT id FROM journal_entry WHERE status_event_id = 3")
+    a.client.post(f"/entries/{eid}/delete")
+    assert a.one("SELECT COUNT(*) FROM work_completion_count") == 0
+    objects = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2"
+    trigger = "SELECT sql FROM sqlite_master WHERE name = ?"
+    squash = lambda sql: re.sub(r"\s+", "", sql)
+    fresh = App()
+    conn, new_conn = a.db(), fresh.db()
+    try:
+        assert conn.execute(objects).fetchall() == new_conn.execute(objects).fetchall()
+        for name in ("journal_status_deleted", "journal_status_moved"):
+            assert squash(conn.execute(trigger, (name,)).fetchone()[0]) == squash(new_conn.execute(trigger, (name,)).fetchone()[0]), name
+    finally:
+        conn.close()
+        new_conn.close()
+
+def test_upgrade_from_v9_journal_adds_cw_link():
+    def old_data(conn):
+        conn.execute("INSERT INTO work(id, title, format_code) VALUES (1, 'One', 'manga')")
+        conn.execute("INSERT INTO tag(id, name) VALUES (900, 'Old Parent'), (901, 'Old Kid')")
+        conn.execute("UPDATE tag SET parent_id = 900 WHERE id = 901")
+        conn.execute("INSERT INTO cw_setting(tag_id, blur, badge) VALUES (900, 0, 1), (901, 1, 0)")   # as "Apply CW" left them
+        conn.execute("INSERT INTO work_tag(work_id, tag_id) VALUES (1, 901)")
+    a = App(old_schema="schema_v9.sql", before=old_data)
+    assert a.one("PRAGMA user_version") == V and len(backups(a)) == 1
+    assert a.one("SELECT link_children FROM cw_setting WHERE tag_id = 900") == 0   # not linked
+    assert a.one("SELECT blur || badge FROM work_cw WHERE work_id = 1") == "10"     # the kid keeps its own CW and settings
+    edit_tag(a, 900, cw="1", cw_link="1")
+    edit_tag(a, 901)   # untick the kid's own CW: the link still makes it one
+    assert a.one("SELECT linked_from FROM tag_cw WHERE tag_id = 901") == 900
+    assert a.one("SELECT blur || badge FROM work_cw WHERE work_id = 1") == "01"     # now the parent's settings
+    objects = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2"
+    columns = "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('cw_setting')"
+    view = "SELECT sql FROM sqlite_master WHERE name = ?"
+    squash = lambda sql: re.sub(r"\s+", "", sql)
+    fresh = App()
+    conn, new_conn = a.db(), fresh.db()
+    try:
+        assert conn.execute(objects).fetchall() == new_conn.execute(objects).fetchall()
+        assert conn.execute(columns).fetchall() == new_conn.execute(columns).fetchall()
+        for name in ("tag_cw", "image_cw", "work_cw"):
+            assert squash(conn.execute(view, (name,)).fetchone()[0]) == squash(new_conn.execute(view, (name,)).fetchone()[0]), name
     finally:
         conn.close()
         new_conn.close()

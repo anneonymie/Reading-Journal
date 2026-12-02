@@ -36,6 +36,16 @@ Flask app served by waitress. Server-rendered Jinja templates; plain SQL through
 - Sample data: `python seed.py`, then run the app with `JOURNAL_DATA=journal-demo`.
 - Start the app: `start.bat`
 
+## Keeping the requirements in sync
+
+The requirements are living: they change when the app teaches us something, but only by decision.
+
+- `thonks.md` is the inbox; the requirements hold what's decided. An idea moves over once it's settled.
+- When a thonks item, a request or the code conflicts with the requirements, quote the line it conflicts with and propose new wording. I pick the wording or keep the old rule.
+- The requirements may describe things not built yet, but never the opposite of what the app does. A requirement change and the code it affects land in the same commit, along with its test.
+- Use "never" and other prohibitions only where they protect my data (e.g. my writing is never lost or rewritten). Elsewhere, describe how the app behaves.
+- When a rule is reversed, add a short italic note saying when and why (e.g. *Changed after 0.7.0: ...*), so it doesn't get reversed back by accident.
+
 ## Rules
 
 - Run both test files after any change to the schema or app. Add or update a test for every new rule.

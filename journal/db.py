@@ -14,7 +14,7 @@ STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags.csv"
 STARTER_CATEGORIES_PATH = Path(__file__).resolve().parent / "starter_categories.csv"
 # The starter tags as they were in 0.6.0, for the upgrades that load them. Never edit it.
 UPGRADE_STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags_for_upgrades.json"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 MIN_SQLITE = (3, 43, 0)
 
 
@@ -109,6 +109,80 @@ def _v7_to_v8(conn):
     # Two default CWs get capitals like every other tag, unless they've been renamed since.
     for old, new in (("Explicit sex", "Explicit Sex"), ("Sexual assault", "Sexual Assault")):
         conn.execute("UPDATE tag SET name = ? WHERE name = ? COLLATE BINARY", (new, old))
+
+
+def _v8_to_v9(conn):
+    # Status-change entries become the status history: deleting one undoes the change, moving its date moves it.
+    # A change whose entry was deleted under the old rules gets its entry back, so it can be seen and deleted.
+    conn.execute("""INSERT INTO journal_entry(work_id, kind, posted_at, status_event_id, status_to)
+                    SELECT se.work_id, 'status', se.changed_at, se.id, se.status_code FROM status_event se
+                    WHERE NOT EXISTS (SELECT 1 FROM journal_entry WHERE status_event_id = se.id)
+                    ORDER BY se.changed_at, se.id""")
+    # Where an entry's date was edited, the history follows the date shown in the journal.
+    conn.execute("""UPDATE status_event SET changed_at = (SELECT posted_at FROM journal_entry WHERE status_event_id = status_event.id)
+                    WHERE changed_at <> (SELECT posted_at FROM journal_entry WHERE status_event_id = status_event.id)""")
+    from_previous = """UPDATE journal_entry SET status_from = (
+                           SELECT p.status_to FROM journal_entry p
+                           WHERE p.work_id = journal_entry.work_id AND p.kind = 'status'
+                             AND (p.posted_at, p.id) < (journal_entry.posted_at, journal_entry.id)
+                           ORDER BY p.posted_at DESC, p.id DESC LIMIT 1)
+                       WHERE {where}"""
+    conn.execute(from_previous.format(where="kind = 'status'"))
+    conn.execute(f"""CREATE TRIGGER journal_status_deleted
+                     AFTER DELETE ON journal_entry
+                     WHEN OLD.kind = 'status'
+                     BEGIN
+                         DELETE FROM status_event WHERE id = OLD.status_event_id;
+                         {from_previous.format(where="work_id = OLD.work_id AND kind = 'status'")};
+                     END""")
+    conn.execute(f"""CREATE TRIGGER journal_status_moved
+                     AFTER UPDATE OF posted_at ON journal_entry
+                     WHEN NEW.kind = 'status' AND NEW.posted_at IS NOT OLD.posted_at
+                     BEGIN
+                         UPDATE status_event SET changed_at = NEW.posted_at WHERE id = NEW.status_event_id;
+                         {from_previous.format(where="work_id = NEW.work_id AND kind = 'status'")};
+                     END""")
+
+
+def _v9_to_v10(conn):
+    # The CW link: a CW tag can pass its CW to every tag inside it, worked out when needed, never copied.
+    # Tags marked by the old "Apply CW to all its children" keep their own CW.
+    conn.execute("""ALTER TABLE cw_setting ADD COLUMN
+                    link_children INTEGER NOT NULL DEFAULT 0 CHECK (link_children IN (0,1))""")
+    conn.execute("""CREATE VIEW tag_cw AS
+                    WITH RECURSIVE linked(tag_id, source_id, depth) AS (
+                        SELECT t.id, cs.tag_id, 1 FROM cw_setting cs JOIN tag t ON t.parent_id = cs.tag_id
+                        WHERE cs.link_children = 1
+                        UNION
+                        SELECT t.id, l.source_id, l.depth + 1 FROM linked l JOIN tag t ON t.parent_id = l.tag_id
+                        WHERE l.depth < 50
+                    ),
+                    nearest AS (SELECT tag_id, source_id, MIN(depth) AS depth FROM linked GROUP BY tag_id)
+                    SELECT t.id AS tag_id,
+                           coalesce(own.blur,  src.blur)  AS blur,
+                           coalesce(own.badge, src.badge) AS badge,
+                           CASE WHEN own.tag_id IS NULL THEN n.source_id END AS linked_from
+                    FROM tag t
+                    LEFT JOIN cw_setting own ON own.tag_id = t.id
+                    LEFT JOIN nearest n      ON n.tag_id = t.id
+                    LEFT JOIN cw_setting src ON src.tag_id = n.source_id
+                    WHERE own.tag_id IS NOT NULL OR n.tag_id IS NOT NULL""")
+    conn.execute("DROP VIEW image_cw")
+    conn.execute("DROP VIEW work_cw")
+    conn.execute("""CREATE VIEW image_cw AS
+                    SELECT it.image_id, MAX(cw.blur) AS blur, MAX(cw.badge) AS badge,
+                           group_concat(DISTINCT t.name) AS cw_tags
+                    FROM image_tag it
+                    JOIN tag_cw cw ON cw.tag_id = it.tag_id
+                    JOIN tag t     ON t.id = it.tag_id
+                    GROUP BY it.image_id""")
+    conn.execute("""CREATE VIEW work_cw AS
+                    SELECT wt.work_id, MAX(cw.blur) AS blur, MAX(cw.badge) AS badge,
+                           group_concat(DISTINCT t.name) AS cw_tags
+                    FROM work_tag wt
+                    JOIN tag_cw cw ON cw.tag_id = wt.tag_id
+                    JOIN tag t     ON t.id = wt.tag_id
+                    GROUP BY wt.work_id""")
 
 
 # General is the base every journal gets; the others are add-ons, each bringing its own tags.
@@ -208,7 +282,7 @@ def add_starter_tags(conn, categories, tags):
 # All steps run in one transaction, so they must use conn.execute(), never
 # conn.executescript(), which commits part-way through.
 # old_schemas/ keeps each earlier schema.sql so tests can upgrade a real old database.
-MIGRATIONS = {2: _v2_to_v3, 3: _v3_to_v4, 4: _v4_to_v5, 5: _v5_to_v6, 6: _v6_to_v7, 7: _v7_to_v8}
+MIGRATIONS = {2: _v2_to_v3, 3: _v3_to_v4, 4: _v4_to_v5, 5: _v5_to_v6, 6: _v6_to_v7, 7: _v7_to_v8, 8: _v8_to_v9, 9: _v9_to_v10}
 
 
 class SetupError(RuntimeError):

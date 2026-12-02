@@ -3,6 +3,27 @@ Updates to the Reading Journal app. The current app version appears at the botto
 
 ## Unreleased
 
+- Database upgrade: level 10
+
+### Status history
+- Journal: deleting a status change undoes it, so an accidental Completed no longer counts. A work's only status change can't be deleted.
+- Journal: changing the date of a status change moves it accordingly in the journal. Status changes are able to see the previous status in order to report that something changed from X to Y.
+- Journal: posting a journal entry with chapter progress on a work that was previously TBR or Paused changes it to Currently Reading.
+- Because this changed how status changes affect a work, old status changes whose journal entry was deleted before this version are back in the journal, so they can be deleted for real.
+
+### Tags
+- 🔗 Linked Content Warnings! A CW tag can be linked, making every tag inside it automatically a CW too. Toggling the link off takes the CW back off them, except from tags that had CWs turned on manually. This replaces "Apply CW to all its children".
+- Work pages: clicking a tag shows its reason, Edit Tag and Remove. Category, parent tag and CW are offered only for Uncategorized tags, and a tag created on a work opens them straight away.
+- Edit Tag: typing a tag that doesn't exist in the Parent tag box offers to create it automatically.
+- Tag pages: now a tag can be added directly to other works from the "Works with this tag" area instead of manually going to the work's page and adding it there.
+- Tag pages: "No description yet" is gone.
+- Adding a tag: typing an alias suggests the tag's own name first, *then* the alias (typing "Non-C" offers NonCon, then Non-Consent).
+- Work pages: Added more space between the content warnings and the other tags.
+
+### Other
+- Work pages: ↑ and ↓ buttons jump to the first and newest journal entries, once the journal is longer than the screen.
+- Add/Edit Work: months are listed with their numbers ("04 April"), and typing a month's number, with or without a leading zero picks it. Keyboard warriors rejoice. It's me, I'm a keyboard warrior and I am rejoicing.
+
 ## 0.7.0 (2026-11-30)
 
 - Database upgrade: level 8

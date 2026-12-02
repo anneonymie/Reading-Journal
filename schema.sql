@@ -301,9 +301,9 @@ CREATE TABLE journal_entry (
     progress_value  REAL CHECK (progress_value >= 0),
     progress_unit   TEXT REFERENCES progress_unit(code),
 
-    -- Status entries are a log of the change, not a link that controls it.
-    -- Deleting the entry leaves the status_event alone; deleting the
-    -- status_event leaves this entry (and its snapshot) alone.
+    -- A status entry is its status_event's face in the journal: deleting the
+    -- entry deletes the event, and moving its date moves the event (triggers
+    -- below). status_from always names the status entry before it.
     status_event_id INTEGER REFERENCES status_event(id) ON DELETE SET NULL,
     status_from     TEXT REFERENCES status(code),
     status_to       TEXT REFERENCES status(code),
@@ -320,6 +320,35 @@ CREATE TABLE journal_entry (
 ) STRICT;
 
 CREATE INDEX journal_entry_work ON journal_entry(work_id, posted_at);
+
+-- The status entries are the status history. Deleting one undoes that change;
+-- moving its date moves the change. Either way, each status entry's "from" is
+-- then set again to the status entry just before it.
+CREATE TRIGGER journal_status_deleted
+AFTER DELETE ON journal_entry
+WHEN OLD.kind = 'status'
+BEGIN
+    DELETE FROM status_event WHERE id = OLD.status_event_id;
+    UPDATE journal_entry SET status_from = (
+        SELECT p.status_to FROM journal_entry p
+        WHERE p.work_id = journal_entry.work_id AND p.kind = 'status'
+          AND (p.posted_at, p.id) < (journal_entry.posted_at, journal_entry.id)
+        ORDER BY p.posted_at DESC, p.id DESC LIMIT 1)
+    WHERE work_id = OLD.work_id AND kind = 'status';
+END;
+
+CREATE TRIGGER journal_status_moved
+AFTER UPDATE OF posted_at ON journal_entry
+WHEN NEW.kind = 'status' AND NEW.posted_at IS NOT OLD.posted_at
+BEGIN
+    UPDATE status_event SET changed_at = NEW.posted_at WHERE id = NEW.status_event_id;
+    UPDATE journal_entry SET status_from = (
+        SELECT p.status_to FROM journal_entry p
+        WHERE p.work_id = journal_entry.work_id AND p.kind = 'status'
+          AND (p.posted_at, p.id) < (journal_entry.posted_at, journal_entry.id)
+        ORDER BY p.posted_at DESC, p.id DESC LIMIT 1)
+    WHERE work_id = NEW.work_id AND kind = 'status';
+END;
 
 -- Entries whose unit doesn't match the series are flagged (0) and ignored
 CREATE VIEW journal_entry_progress AS
@@ -446,13 +475,37 @@ BEGIN
     SELECT RAISE(ABORT, 'tag name matches an existing alias');
 END;
 
--- A tag is a content warning if it has a row here. Display settings live here too.
+-- A tag is a content warning of its own if it has a row here. Display settings live here too.
+-- link_children = 1 (the 🔗 link) makes every tag inside it, at any depth, a CW too (see tag_cw).
 CREATE TABLE cw_setting (
-    tag_id     INTEGER PRIMARY KEY REFERENCES tag(id) ON DELETE CASCADE,
-    blur       INTEGER NOT NULL DEFAULT 1 CHECK (blur IN (0,1)),
-    badge      INTEGER NOT NULL DEFAULT 1 CHECK (badge IN (0,1)),
-    is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0,1))
+    tag_id        INTEGER PRIMARY KEY REFERENCES tag(id) ON DELETE CASCADE,
+    blur          INTEGER NOT NULL DEFAULT 1 CHECK (blur IN (0,1)),
+    badge         INTEGER NOT NULL DEFAULT 1 CHECK (badge IN (0,1)),
+    is_default    INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0,1)),
+    link_children INTEGER NOT NULL DEFAULT 0 CHECK (link_children IN (0,1))
 ) STRICT;
+
+-- Every tag that is a CW: its own (cw_setting), or passed down by the nearest linked CW tag above
+-- it (linked_from). Nothing is copied onto the tags inside, so unlinking takes back only what the
+-- link gave. blur and badge come from the tag's own setting, or else from that linked tag.
+CREATE VIEW tag_cw AS
+WITH RECURSIVE linked(tag_id, source_id, depth) AS (
+    SELECT t.id, cs.tag_id, 1 FROM cw_setting cs JOIN tag t ON t.parent_id = cs.tag_id
+    WHERE cs.link_children = 1
+    UNION
+    SELECT t.id, l.source_id, l.depth + 1 FROM linked l JOIN tag t ON t.parent_id = l.tag_id
+    WHERE l.depth < 50
+),
+nearest AS (SELECT tag_id, source_id, MIN(depth) AS depth FROM linked GROUP BY tag_id)
+SELECT t.id AS tag_id,
+       coalesce(own.blur,  src.blur)  AS blur,
+       coalesce(own.badge, src.badge) AS badge,
+       CASE WHEN own.tag_id IS NULL THEN n.source_id END AS linked_from
+FROM tag t
+LEFT JOIN cw_setting own ON own.tag_id = t.id
+LEFT JOIN nearest n      ON n.tag_id = t.id
+LEFT JOIN cw_setting src ON src.tag_id = n.source_id
+WHERE own.tag_id IS NOT NULL OR n.tag_id IS NOT NULL;
 
 -- Per-work tagging with an optional justification, and the alias it was added by
 CREATE TABLE work_tag (
@@ -499,28 +552,28 @@ CREATE TABLE image_tag (
 
 CREATE INDEX image_tag_tag ON image_tag(tag_id);
 
--- CW display for any image: blur/badge if any of its tags is a CW. A parent's CW isn't
--- inherited; the app's "Apply CW to all its children" marks the children instead.
--- Every screen that shows an image reads this, so the setting is consistent everywhere.
+-- CW display for any image: blur/badge if any of its tags is a CW, of its own or through a
+-- linked tag above it (tag_cw). Every screen that shows an image reads this, so the setting
+-- is consistent everywhere.
 CREATE VIEW image_cw AS
 SELECT it.image_id,
-       MAX(cs.blur)  AS blur,
-       MAX(cs.badge) AS badge,
+       MAX(cw.blur)  AS blur,
+       MAX(cw.badge) AS badge,
        group_concat(DISTINCT t.name) AS cw_tags
 FROM image_tag it
-JOIN cw_setting cs ON cs.tag_id = it.tag_id
-JOIN tag t         ON t.id = it.tag_id
+JOIN tag_cw cw ON cw.tag_id = it.tag_id
+JOIN tag t     ON t.id = it.tag_id
 GROUP BY it.image_id;
 
 -- Same for works (CW badges on library cards and work pages)
 CREATE VIEW work_cw AS
 SELECT wt.work_id,
-       MAX(cs.blur)  AS blur,
-       MAX(cs.badge) AS badge,
+       MAX(cw.blur)  AS blur,
+       MAX(cw.badge) AS badge,
        group_concat(DISTINCT t.name) AS cw_tags
 FROM work_tag wt
-JOIN cw_setting cs ON cs.tag_id = wt.tag_id
-JOIN tag t         ON t.id = wt.tag_id
+JOIN tag_cw cw ON cw.tag_id = wt.tag_id
+JOIN tag t     ON t.id = wt.tag_id
 GROUP BY wt.work_id;
 
 -- Tag search index: names and aliases, trigram for fuzzy/substring matching
@@ -686,4 +739,4 @@ CREATE TABLE app_setting (
 ) STRICT;
 
 -- Schema version, for future migrations
-PRAGMA user_version = 8;
+PRAGMA user_version = 10;

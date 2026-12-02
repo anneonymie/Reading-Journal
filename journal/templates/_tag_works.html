@@ -1,0 +1,33 @@
+{# "Works with this tag" on a tag's page. Also sent on its own after adding a work from the box
+   below it, so the page can swap it in without reloading. Needs: tag, works, has_children, library_count. #}
+{% from "_macros.html" import cover %}
+<section class="tag-works-section" id="tag-works">
+  <div class="category-head">
+    <h2>Works with this tag <span class="count">{{ works|length }}</span></h2>
+    {% if library_count %}<a href="{{ url_for('journal.library', tag=tag.id) }}">Show in library{% if has_children %}, with the tags inside it ({{ library_count }}){% endif %}</a>{% endif %}
+  </div>
+  <form class="work-add" method="post" action="{{ url_for('journal.tag_work_add', tag_id=tag.id) }}" data-swap="#tag-works">
+    <label for="work-input" class="visually-hidden">Add {{ tag.name }} to a work</label>
+    <div class="tag-input-wrap">
+      <input id="work-input" name="title" maxlength="300" autocomplete="off" placeholder="Add to a work"
+             data-work-input data-not-tag="{{ tag.id }}">
+      <input type="hidden" name="work_id" value="">
+    </div>
+  </form>
+  {% if works %}
+  <ul class="tag-works">
+    {% for w in works %}
+    <li>
+      <a href="{{ url_for('journal.work_page', work_id=w.id) }}">{{ cover(w.cover_path, w.title, "cover small") }}</a>
+      <div>
+        <a class="tag-work-title" href="{{ url_for('journal.work_page', work_id=w.id) }}#tags">{{ w.title }}</a>
+        <span class="book-meta">{{ w.format_label }}{% if w.alias %}, tagged {{ w.alias }}{% endif %}</span>
+        {% if w.justification_md %}<div class="prose">{{ w.justification_md|md }}</div>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="hint">No works have this tag yet.</p>
+  {% endif %}
+</section>

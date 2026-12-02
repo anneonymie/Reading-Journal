@@ -4,7 +4,7 @@
 {% block content %}
 <div class="work">
   <p class="crumb"><a href="{{ url_for('journal.tags_page') }}">Tags</a></p>
-  <div data-inline-edit>
+  <div data-inline-edit id="edit">
     <div data-view>
       <div class="title-row">
         <h1>{{ tag.name }}</h1>
@@ -12,23 +12,16 @@
       </div>
       <p class="tag-meta">
         <a class="chip" style="--cat: {{ tag.color }}" href="{{ url_for('journal.tags_page') }}#{{ 'category-%d'|format(tag.category_id) if tag.category_id else 'uncategorized' }}">{{ tag.category_name }}</a>
-        {% if tag.is_cw %}<span class="cw-badge">Content warning</span>{% endif %}
+        {% if tag.is_cw %}<span class="cw-badge">Content warning{% if tag.cw_from %} (from <a href="{{ url_for('journal.tag_page', tag_id=tag.cw_from_id) }}">{{ tag.cw_from }}</a> 🔗){% endif %}</span>{% endif %}
       </p>
-      {% if tag.description_md %}<div class="prose">{{ tag.description_md|md }}</div>{% else %}<p class="hint">No description yet.</p>{% endif %}
+      {% if tag.description_md %}<div class="prose">{{ tag.description_md|md }}</div>{% endif %}
       <dl class="facts tag-facts">
         {% if aliases %}<dt>Aliases</dt><dd>{% for a in aliases %}<a href="{{ url_for('journal.library', alias=a.alias) }}" title="Works tagged {{ a.alias }}">{{ a.alias }}</a>{{ ", " if not loop.last }}{% endfor %}</dd>{% endif %}
         {% if parent %}<dt>Parent tag</dt><dd>{{ tag_chip(parent) }}</dd>{% endif %}
         {% if children %}<dt>Contains</dt><dd><ul class="chips">{% for ch in children %}<li>{{ tag_chip(ch) }}</li>{% endfor %}</ul></dd>{% endif %}
       </dl>
-      {% if tag.is_cw and not_cw_inside %}
-      {% set n = not_cw_inside|length %}
-      <form method="post" action="{{ url_for('journal.tag_cw_children', tag_id=tag.id) }}" class="cw-children"
-            data-confirm="Mark {{ n }} {{ 'tag' if n == 1 else 'tags' }} inside {{ tag.name }} as content warnings?
-
-{{ not_cw_inside[:10]|join(', ') }}{% if n > 10 %}, and {{ n - 10 }} more{% endif %}">
-        <button type="submit" class="secondary small">Apply CW to all its children</button>
-        <span class="hint">{{ n }} {{ 'tag' if n == 1 else 'tags' }} inside it {{ 'isn’t a content warning' if n == 1 else 'aren’t content warnings' }} yet.</span>
-      </form>
+      {% if tag.cw_link %}
+      <p class="cw-link">🔗 Every tag inside it is a content warning too{% if inside %} ({{ inside }} {{ 'tag' if inside == 1 else 'tags' }}){% endif %}.</p>
       {% endif %}
     </div>
     <form method="post" action="{{ url_for('journal.tag_update', tag_id=tag.id) }}" class="stack" data-form hidden
@@ -42,16 +35,22 @@
             {% for c in categories %}<option value="{{ c.id }}" {% if c.id == tag.category_id %}selected{% endif %}>{{ c.name }}</option>{% endfor %}
           </select>
         </label>
-        {# The same suggestions as Add a tag, but picking one only fills the box in. #}
+        {# The same suggestions as Add a tag, but picking one only fills the box in. A name that
+           isn't a tag yet becomes one when the tag is saved. #}
         <div class="field">
           <label for="parent-input">Parent tag</label>
           <div class="tag-input-wrap">
             <input id="parent-input" name="parent" value="{{ parent.name if parent else '' }}" maxlength="100" autocomplete="off"
-                   placeholder="No parent tag" data-tag-input data-fill-only data-parent-for="{{ tag.id }}" data-parent-input>
+                   placeholder="No parent tag" data-tag-input data-fill-only data-allow-new data-parent-for="{{ tag.id }}" data-parent-input>
           </div>
         </div>
       </div>
-      <label class="check"><input type="checkbox" name="cw" value="1" {% if tag.is_cw %}checked{% endif %}> Make this tag a Content Warning</label>
+      <div class="cw-fields">
+        <label class="check"><input type="checkbox" name="cw" value="1" {% if tag.own_cw %}checked{% endif %} data-cw-box> Make this tag a Content Warning</label>
+        {% if tag.cw_from %}<p class="hint">It's already a content warning through {{ tag.cw_from }} 🔗. Tick this to keep it one if that link is turned off.</p>{% endif %}
+        <label class="check cw-link-check"><input type="checkbox" name="cw_link" value="1" {% if tag.cw_link %}checked{% endif %} data-cw-link-box>
+          🔗 Link: every tag inside it is a content warning too</label>
+      </div>
       <div class="field repeat tag-aliases" data-repeat="+ Add another alias">
         <span>Aliases</span>
         <p class="hint">Typing an alias finds this tag. With Show on works ticked, a work tagged by it shows both names, like “Yaoi (Boys&#39; Love)”. Untick it for spellings and abbreviations.</p>
@@ -105,27 +104,6 @@
     </dialog>
   </div>
 
-  <section class="tag-works-section">
-    <div class="category-head">
-      <h2>Works with this tag <span class="count">{{ works|length }}</span></h2>
-      {% if library_count %}<a href="{{ url_for('journal.library', tag=tag.id) }}">Show in library{% if children %}, with the tags inside it ({{ library_count }}){% endif %}</a>{% endif %}
-    </div>
-    {% if works %}
-    <ul class="tag-works">
-      {% for w in works %}
-      <li>
-        <a href="{{ url_for('journal.work_page', work_id=w.id) }}">{{ cover(w.cover_path, w.title, "cover small") }}</a>
-        <div>
-          <a class="tag-work-title" href="{{ url_for('journal.work_page', work_id=w.id) }}#tags">{{ w.title }}</a>
-          <span class="book-meta">{{ w.format_label }}{% if w.alias %}, tagged {{ w.alias }}{% endif %}</span>
-          {% if w.justification_md %}<div class="prose">{{ w.justification_md|md }}</div>{% endif %}
-        </div>
-      </li>
-      {% endfor %}
-    </ul>
-    {% else %}
-    <p class="hint">No works have this tag yet. Add it from a work's page.</p>
-    {% endif %}
-  </section>
+  {% include "_tag_works.html" %}
 </div>
 {% endblock %}

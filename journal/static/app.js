@@ -69,6 +69,37 @@
     apply();
   }
 
+  // Work pages: the jump buttons appear once the journal runs past the bottom of the screen.
+  const jump = document.querySelector("[data-jump]");
+  if (jump) {
+    const journal = jump.closest(".journal");
+    const check = () => { jump.hidden = journal.getBoundingClientRect().height < window.innerHeight; };
+    check();
+    window.addEventListener("resize", check);
+    new ResizeObserver(check).observe(journal);   // images loading and entries growing
+  }
+
+  // Month lists show "04 April". Typing picks a month by its number (4 or 04) or by its name (apr).
+  document.querySelectorAll("select[data-month]").forEach((select) => {
+    let typed = "";
+    let timer;
+    select.addEventListener("keydown", (e) => {
+      if (e.key.length !== 1 || e.ctrlKey || e.metaKey || e.altKey || !/[\p{L}\d]/u.test(e.key)) return;
+      e.preventDefault();
+      clearTimeout(timer);
+      timer = setTimeout(() => { typed = ""; }, 1000);
+      typed += e.key.toLowerCase();
+      const options = Array.from(select.options).filter((o) => o.value);
+      const match = /^\d+$/.test(typed)
+        ? options.find((o) => Number(o.value) === Number(typed))
+        : options.find((o) => o.text.replace(/^\d+\s*/, "").toLowerCase().startsWith(typed));
+      if (match && select.value !== match.value) {
+        select.value = match.value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+  });
+
   // Repeating rows (creators, alternate titles): a button that adds a blank copy of the last row.
   // Enter moves on to the next box, adding one if needed, and pasting several lines fills a box per line.
   // Each creator row's tick boxes carry its row number, so rows are renumbered after one is added.
@@ -157,6 +188,8 @@
       form.hidden = true;
       view.hidden = false;
     });
+    // A link to the page with #edit (Edit Tag in a work's tag pop-up) opens the form straight away.
+    if (box.id && location.hash === `#${box.id}`) box.querySelector("[data-edit]").click();
   });
 
   // Images: pick, paste or drop them in; drag to reorder; × takes one off.
@@ -255,6 +288,9 @@
 
   // ---------- tags
 
+  // Boxes that suggest as you type: tags (data-tag-input) and, on a tag's page, works (data-work-input).
+  const TYPE_BOX = "[data-tag-input], [data-work-input]";
+
   // Forms marked data-swap post in the background; the server sends back the box named by
   // data-swap (e.g. #tags), which replaces the old one. Nothing else on the page reloads.
   document.addEventListener("submit", async (e) => {
@@ -262,8 +298,8 @@
     if (!form || e.defaultPrevented) return;
     e.preventDefault();
     const body = new FormData(form);
-    // Adding a tag: empty the box straight away, so typing the next tag can start while this one saves.
-    const typing = form.matches(".tag-add") ? form.querySelector("[data-tag-input]") : null;
+    // Adding a tag (or a work to a tag): empty the box straight away, so typing the next one can start while this one saves.
+    const typing = form.matches(".tag-add, .work-add") ? form.querySelector(TYPE_BOX) : null;
     if (typing) typing.value = "";
     let response;
     try {
@@ -272,13 +308,13 @@
       response = null;
     }
     if (!response || !response.ok) {   // put things back and let the page show what went wrong
-      if (typing) typing.value = body.get("name");
+      if (typing) typing.value = body.get(typing.name);
       HTMLFormElement.prototype.submit.call(form);
       return;
     }
     document.querySelector(form.dataset.swap).outerHTML = await response.text();
-    if (typing) {   // carry over anything typed meanwhile, and stay ready for the next tag
-      const fresh = document.querySelector(`${form.dataset.swap} [data-tag-input]`);
+    if (typing) {   // carry over anything typed meanwhile, and stay ready for the next one
+      const fresh = document.querySelector(form.dataset.swap).querySelector(TYPE_BOX);
       fresh.value = typing.value;
       fresh.focus();
       if (fresh.value) fresh.dispatchEvent(new Event("input", { bubbles: true }));
@@ -331,6 +367,12 @@
   const pick = (input, li) => {
     pending++;   // drop any suggestions still on their way
     closeSuggestions(input);
+    if (input.matches("[data-work-input]")) {   // a tag's page: tag the chosen work
+      input.value = li.dataset.name;
+      input.form.querySelector('[name="work_id"]').value = li.dataset.workId;
+      input.form.requestSubmit();
+      return;
+    }
     if (li.dataset.onWork) {   // nothing to add: point out the tag that's already there
       input.value = "";
       const chip = document.querySelector(`#tags [data-tag-id="${li.dataset.onWork}"]`);
@@ -345,13 +387,40 @@
   };
   document.addEventListener("input", async (e) => {
     const input = e.target;
-    if (!input.matches?.("[data-tag-input]")) return;
+    if (!input.matches?.(TYPE_BOX)) return;
     const q = input.value.trim().replace(/\s+/g, " ");
-    const fillOnly = input.hasAttribute("data-fill-only");   // chooses an existing tag; never creates one
+    const fillOnly = input.hasAttribute("data-fill-only");   // picking only fills the box in
+    const mayCreate = !fillOnly || input.hasAttribute("data-allow-new");   // offers to create a tag that isn't there yet
     const ticket = ++pending;
     if (!q) { closeSuggestions(input); return; }
     await new Promise((r) => setTimeout(r, 120));   // wait for a pause in typing
     if (ticket !== pending) return;
+    if (input.matches("[data-work-input]")) {
+      let works = [];
+      try {
+        works = await (await fetch(`/works/suggest?${new URLSearchParams({ q, not_tag: input.dataset.notTag })}`)).json();
+      } catch (_) { /* no suggestions this time */ }
+      if (ticket !== pending || document.activeElement !== input) return;
+      const list = suggestBox(input);
+      list.innerHTML = "";
+      works.forEach((w, i) => {
+        const li = document.createElement("li");
+        li.setAttribute("role", "option");
+        li.id = `${list.id}-${i}`;
+        li.dataset.name = w.title;
+        li.dataset.workId = w.id;
+        const name = document.createElement("span");
+        name.textContent = w.title;
+        const why = document.createElement("span");
+        why.className = "why";
+        why.textContent = w.alt ? `aka ${w.alt}` : w.format;
+        li.append(name, why);
+        list.appendChild(li);
+      });
+      list.hidden = list.children.length === 0;
+      input.setAttribute("aria-expanded", String(!list.hidden));
+      return;
+    }
     const params = new URLSearchParams({ q });
     if (input.dataset.work) params.set("work", input.dataset.work);
     if (input.dataset.parentFor) params.set("parent_for", input.dataset.parentFor);
@@ -388,7 +457,7 @@
       li.append(dot, name, why);
       list.appendChild(li);
     });
-    if (!exact && !fillOnly) {
+    if (!exact && mayCreate) {
       const li = document.createElement("li");
       li.setAttribute("role", "option");
       li.id = `${list.id}-new`;
@@ -402,7 +471,7 @@
   });
   document.addEventListener("keydown", (e) => {
     const input = e.target;
-    if (!input.matches?.("[data-tag-input]")) return;
+    if (!input.matches?.(TYPE_BOX)) return;
     const list = suggestBox(input);
     const items = Array.from(list.children);
     const current = items.findIndex((li) => li.getAttribute("aria-selected") === "true");
@@ -413,7 +482,9 @@
       input.setAttribute("aria-activedescendant", items[next].id);
     } else if (e.key === "Enter" && !list.hidden && !e.ctrlKey && !e.metaKey) {
       // With none highlighted, a tag typed in full that's already on the work is pointed out instead of added.
-      const li = items[current] || items.find((i) => i.dataset.exact && i.dataset.onWork);
+      // A work box takes the first suggestion.
+      const li = items[current] || items.find((i) => i.dataset.exact && i.dataset.onWork)
+        || (input.matches("[data-work-input]") ? items[0] : null);
       if (!li) return;
       e.preventDefault();
       pick(input, li);
@@ -426,29 +497,41 @@
     const li = e.target.closest(".tag-suggest li");
     if (li) {
       e.preventDefault();   // keep focus in the box
-      pick(li.closest(".tag-input-wrap").querySelector("[data-tag-input]"), li);
+      pick(li.closest(".tag-input-wrap").querySelector(TYPE_BOX), li);
     }
   });
   document.addEventListener("focusout", (e) => {
-    if (e.target.matches?.("[data-tag-input]")) closeSuggestions(e.target);
+    if (e.target.matches?.(TYPE_BOX)) closeSuggestions(e.target);
   });
 
-  // Tag page: putting a tag inside a CW tag asks whether to make it a CW too. Nothing is inherited.
-  document.querySelectorAll("form[data-tag-form]").forEach((form) => {
+  // Edit Tag: the 🔗 link is only for a content warning, so it's grayed out while the CW box is unticked.
+  document.querySelectorAll("[data-cw-link-box]").forEach((link) => {
+    const cw = link.form.querySelector("[data-cw-box]");
+    const sync = () => {
+      link.disabled = !cw.checked;
+      link.closest("label").title = cw.checked ? "" : "Only a content warning can pass its warning to the tags inside it.";
+    };
+    cw.addEventListener("change", sync);
+    link.form.addEventListener("reset", () => setTimeout(sync));
+    sync();
+  });
+
+  // Edit Tag and a new tag's pop-up: putting a tag inside a CW tag asks whether to make it a CW too.
+  // (Runs first, before a pop-up's form is sent in the background.)
+  document.addEventListener("submit", (e) => {
+    const form = e.target.closest?.("form[data-tag-form]");
+    if (!form || (e.submitter && e.submitter.hasAttribute("formaction"))) return;   // Delete tag
     const parent = form.querySelector("[data-parent-input]");
     const cw = form.querySelector('input[name="cw"]');
+    if (!parent || !cw) return;
+    const name = parent.value.trim();
+    if (!name || name.toLowerCase() === parent.defaultValue.trim().toLowerCase() || cw.checked) return;
     const cwNames = JSON.parse(form.dataset.cwNames).map((n) => n.toLowerCase());
-    const before = parent.value.trim().toLowerCase();
-    form.addEventListener("submit", (e) => {
-      if (e.submitter && e.submitter.hasAttribute("formaction")) return;   // Delete tag
-      const name = parent.value.trim();
-      if (!name || name.toLowerCase() === before || cw.checked) return;
-      const isCw = cwNames.includes(name.toLowerCase());
-      if (isCw && window.confirm(`${name} is a content warning. Mark ${form.dataset.tagName} as a content warning too?`)) {
-        cw.checked = true;
-      }
-    });
-  });
+    if (cwNames.includes(name.toLowerCase())
+        && window.confirm(`${name} is a content warning. Mark ${form.dataset.tagName} as a content warning too?`)) {
+      cw.checked = true;
+    }
+  }, true);
 
   // Edit Tag: saved aliases. Rename and × only mark what should happen; saving the tag does it.
   const aliasDialog = document.querySelector("[data-alias-dialog]");

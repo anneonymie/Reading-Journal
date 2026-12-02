@@ -101,6 +101,11 @@
 
   <section class="journal" aria-labelledby="journal-heading">
     <h2 id="journal-heading">Journal</h2>
+    {# Shown once the journal is longer than the screen. #}
+    <nav class="jump" aria-label="Jump within the journal" data-jump hidden>
+      <a href="#journal-heading" title="Jump to the first entry" aria-label="Jump to the first entry">↑</a>
+      <a href="#composer" title="Jump to the newest entry" aria-label="Jump to the newest entry">↓</a>
+    </nav>
     {% if entries %}
     <ol class="feed">
       {% for e in entries %}
@@ -126,7 +131,7 @@
           <span class="entry-actions">
             <a href="{{ url_for('journal.entry_edit', entry_id=e.id) }}">Edit</a>
             <form method="post" action="{{ url_for('journal.entry_delete', entry_id=e.id) }}"
-                  data-confirm="Delete this entry? {% if e.kind == 'status' %}The status itself won't change.{% else %}Progress on the work won't change.{% endif %}">
+                  data-confirm="Delete this entry? {% if e.kind == 'status' %}This undoes the status change. Progress on the work won't change.{% else %}Progress on the work won't change.{% endif %}">
               <button type="submit" class="link">Delete</button>
             </form>
           </span>

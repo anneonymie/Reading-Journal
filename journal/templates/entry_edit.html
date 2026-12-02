@@ -12,7 +12,7 @@
     <p class="status-line">
       {% if entry.from_label %}{{ entry.from_label }} to <strong>{{ entry.to_label }}</strong>{% else %}Added as <strong>{{ entry.to_label }}</strong>{% endif %}
     </p>
-    <p class="hint">This entry is a record of a status change. Editing or deleting it doesn't change the work's status.</p>
+    <p class="hint">This entry is part of the work's status history. Changing its date moves the change in the history; deleting it undoes the change.</p>
   {% endif %}
 
   <label class="field">

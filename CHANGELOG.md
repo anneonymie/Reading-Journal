@@ -3,6 +3,8 @@ Updates to the Reading Journal app. The current app version appears at the botto
 
 ## Unreleased
 
+## 0.8.0 (2026-12-01)
+
 - Database upgrade: level 10
 
 ### Status history

@@ -408,7 +408,8 @@ button.small { min-height: 2rem; padding: .2rem .8rem; font-size: .9rem; }
 .cw-badge { font-size: .85rem; font-weight: 600; color: var(--danger); }
 .cw-badge::before { content: "⚠ "; }
 .tag-facts { margin-top: 1rem; }
-.cw-link { margin: 1rem 0 0; color: var(--ink-soft); }
+.cw-link { cursor: help; }
+.cw-mark { color: var(--danger); }
 .cw-fields { display: flex; flex-direction: column; gap: .4rem; }
 .cw-link-check { margin-left: 1.6rem; }
 .cw-link-check:has(input:disabled) { opacity: .5; }

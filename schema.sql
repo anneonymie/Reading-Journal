@@ -136,7 +136,10 @@ CREATE TABLE work (
     notes_md         TEXT,                 -- "where I'm at" notes
 
     created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-    updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+    updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    -- When progress_current last changed, for the library's "recent activity" order.
+    -- NULL until it changes (journals upgraded from version 10 don't know when it last did).
+    progress_changed_at TEXT
 ) STRICT;
 
 -- Keep updated_at current on any change. (Recursive triggers are off by
@@ -146,6 +149,13 @@ AFTER UPDATE ON work
 WHEN NEW.updated_at IS OLD.updated_at
 BEGIN
     UPDATE work SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER work_progress_changed
+AFTER UPDATE OF progress_current ON work
+WHEN NEW.progress_current IS NOT OLD.progress_current
+BEGIN
+    UPDATE work SET progress_changed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = NEW.id;
 END;
 
 CREATE TABLE work_alt_title (
@@ -739,4 +749,4 @@ CREATE TABLE app_setting (
 ) STRICT;
 
 -- Schema version, for future migrations
-PRAGMA user_version = 10;
+PRAGMA user_version = 11;

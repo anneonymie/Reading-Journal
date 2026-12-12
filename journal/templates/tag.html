@@ -13,16 +13,15 @@
       <p class="tag-meta">
         <a class="chip" style="--cat: {{ tag.color }}" href="{{ url_for('journal.tags_page') }}#{{ 'category-%d'|format(tag.category_id) if tag.category_id else 'uncategorized' }}">{{ tag.category_name }}</a>
         {% if tag.is_cw %}<span class="cw-badge">Content warning{% if tag.cw_from %} (from <a href="{{ url_for('journal.tag_page', tag_id=tag.cw_from_id) }}">{{ tag.cw_from }}</a> 🔗){% endif %}</span>{% endif %}
+        {% if tag.cw_link %}<span class="cw-link" tabindex="0" title="CW linking is on: every sub-tag is a content warning too{% if inside %} ({{ inside }}){% endif %}."
+              aria-label="CW linking is on: every sub-tag is a content warning too{% if inside %} ({{ inside }}){% endif %}.">🔗</span>{% endif %}
       </p>
       {% if tag.description_md %}<div class="prose">{{ tag.description_md|md }}</div>{% endif %}
       <dl class="facts tag-facts">
         {% if aliases %}<dt>Aliases</dt><dd>{% for a in aliases %}<a href="{{ url_for('journal.library', alias=a.alias) }}" title="Works tagged {{ a.alias }}">{{ a.alias }}</a>{{ ", " if not loop.last }}{% endfor %}</dd>{% endif %}
         {% if parent %}<dt>Parent tag</dt><dd>{{ tag_chip(parent) }}</dd>{% endif %}
-        {% if children %}<dt>Contains</dt><dd><ul class="chips">{% for ch in children %}<li>{{ tag_chip(ch) }}</li>{% endfor %}</ul></dd>{% endif %}
+        {% if children %}<dt>Sub-tags</dt><dd><ul class="chips">{% for ch in children %}<li>{{ tag_chip(ch) }}</li>{% endfor %}</ul></dd>{% endif %}
       </dl>
-      {% if tag.cw_link %}
-      <p class="cw-link">🔗 Every tag inside it is a content warning too{% if inside %} ({{ inside }} {{ 'tag' if inside == 1 else 'tags' }}){% endif %}.</p>
-      {% endif %}
     </div>
     <form method="post" action="{{ url_for('journal.tag_update', tag_id=tag.id) }}" class="stack" data-form hidden
           data-tag-form data-tag-name="{{ tag.name }}" data-cw-names='{{ cw_names|tojson }}' data-ctrl-enter>
@@ -46,10 +45,10 @@
         </div>
       </div>
       <div class="cw-fields">
-        <label class="check"><input type="checkbox" name="cw" value="1" {% if tag.own_cw %}checked{% endif %} data-cw-box> Make this tag a Content Warning</label>
+        <label class="check"><input type="checkbox" name="cw" value="1" {% if tag.own_cw %}checked{% endif %} data-cw-box> <span class="cw-mark" aria-hidden="true">⚠</span> Make this tag a Content Warning</label>
         {% if tag.cw_from %}<p class="hint">It's already a content warning through {{ tag.cw_from }} 🔗. Tick this to keep it one if that link is turned off.</p>{% endif %}
         <label class="check cw-link-check"><input type="checkbox" name="cw_link" value="1" {% if tag.cw_link %}checked{% endif %} data-cw-link-box>
-          🔗 Link: every tag inside it is a content warning too</label>
+          🔗 Link: every sub-tag is a content warning too</label>
       </div>
       <div class="field repeat tag-aliases" data-repeat="+ Add another alias">
         <span>Aliases</span>

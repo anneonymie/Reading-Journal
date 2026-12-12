@@ -42,7 +42,7 @@
                          placeholder="No parent tag" data-tag-input data-fill-only data-allow-new data-parent-for="{{ t.id }}" data-parent-input>
                 </div>
               </div>
-              <label class="check"><input type="checkbox" name="cw" value="1" {% if t.own_cw %}checked{% endif %}> Content warning{% if t.cw_from %} (already one through {{ t.cw_from }} 🔗){% endif %}</label>
+              <label class="check"><input type="checkbox" name="cw" value="1" {% if t.own_cw %}checked{% endif %}> <span class="cw-mark" aria-hidden="true">⚠</span> Content warning{% if t.cw_from %} (already one through {{ t.cw_from }} 🔗){% endif %}</label>
               <p class="hint">Category, parent tag and content warning change this tag on every work.</p>
               {% endif %}
               <label class="field">

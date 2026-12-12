@@ -8,7 +8,7 @@
   <h1>Library</h1>
   {% if tag %}
   <p class="library-filter">
-    Tagged {% if alias %}{{ alias }} ({{ tag_chip(tag) }}){% else %}{{ tag_chip(tag) }}{% endif %}{% if has_inside %} or a tag inside it{% endif %}
+    Tagged {% if alias %}{{ alias }} ({{ tag_chip(tag) }}){% else %}{{ tag_chip(tag) }}{% endif %}{% if has_inside %} or one of its sub-tags{% endif %}
     <a class="clear-filter" href="{{ url_for('journal.library', status=status) }}" aria-label="Show all works, not just this tag">× Clear</a>
   </p>
   {% endif %}
@@ -36,7 +36,7 @@
   {% endfor %}
 </ul>
 {% elif tag and not total %}
-<p class="empty">No works are tagged {{ label }}{% if has_inside %} or a tag inside it{% endif %} yet.</p>
+<p class="empty">No works are tagged {{ label }}{% if has_inside %} or one of its sub-tags{% endif %} yet.</p>
 {% elif total %}
 <p class="empty">Nothing{% if tag %} tagged {{ label }}{% endif %} is marked {{ (statuses|selectattr('code', 'equalto', status)|first).label }} right now.</p>
 {% else %}

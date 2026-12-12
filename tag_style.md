@@ -10,10 +10,12 @@ How tags and their descriptions are written, in the starter packs and in my own 
 - "/" between a pair: "Teacher/Student", "Older Top/Younger Bottom".
 - If two things share a name, add a word that tells them apart: "Triad" (relationship) and "Chinese Triad" (crime).
 
-## Aliases, child tags and CWs
+## Aliases, sub-tags and CWs
 
 - **Alias:** the same thing under another name, spelling or language (e.g. Yaoi, BL and M/M for Boys' Love).
-- **Child tag:** a narrower kind of its parent (Danmei inside Boys' Love). Every work in the child also counts as the parent.
+- **Sub-tag:** a narrower kind of its parent (Danmei inside Boys' Love). Every work in the sub-tag also counts as the parent.
+  - A sub-tag usually shares its parent's category: Boxing inside Sports is a Genre, like Sports.
+  - Only nest a tag if every work with it really is the parent too. Martial Arts stays out of Sports, because most murim stories aren't about sport. A plot device that shows up in sports stories (Rigged Match) isn't a kind of sports story, so it stands alone.
 - **Show on works:** tick it when the alias says something the main tag doesn't ("Cultivation (Xianxia)"). Untick it for spellings and abbreviations ("NonCon").
 - **CW:** anything a reader might want warning of before reading. 
 

@@ -4,6 +4,7 @@ Each test builds a fresh in-memory database from schema.sql and checks one
 rule from the requirements. Prints PASS/FAIL per test and exits non-zero
 if anything fails.
 """
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -72,6 +73,17 @@ def test_updated_at_touch():
     db.execute("UPDATE work SET updated_at = '2000-01-01T00:00:00Z' WHERE id = 1")
     db.execute("UPDATE work SET title = 'Renamed' WHERE id = 1")
     assert one(db, "SELECT updated_at FROM work WHERE id = 1") != "2000-01-01T00:00:00Z"
+
+def test_progress_changed_at():
+    db = new_db()
+    assert one(db, "SELECT progress_changed_at FROM work WHERE id = 1") is None
+    db.execute("UPDATE work SET title = 'Renamed', notes_md = 'hm' WHERE id = 1")      # other edits: no
+    assert one(db, "SELECT progress_changed_at FROM work WHERE id = 1") is None
+    db.execute("UPDATE work SET progress_current = 3 WHERE id = 1")                    # progress: yes
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", one(db, "SELECT progress_changed_at FROM work WHERE id = 1"))
+    db.execute("UPDATE work SET progress_changed_at = '2000-01-01T00:00:00Z' WHERE id = 1")
+    db.execute("UPDATE work SET progress_current = 3 WHERE id = 1")                    # same value: no change
+    assert one(db, "SELECT progress_changed_at FROM work WHERE id = 1") == "2000-01-01T00:00:00Z"
 
 def test_source_ids():
     db = new_db()
@@ -490,7 +502,7 @@ def test_integrity():
     db = new_db()
     assert one(db, "PRAGMA integrity_check") == "ok"
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert one(db, "PRAGMA user_version") == 10
+    assert one(db, "PRAGMA user_version") == 11
 
 
 if __name__ == "__main__":

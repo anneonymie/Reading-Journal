@@ -77,6 +77,15 @@
     check();
     window.addEventListener("resize", check);
     new ResizeObserver(check).observe(journal);   // images loading and entries growing
+    // The jumps are instant, not the smooth scroll used elsewhere.
+    jump.addEventListener("click", (e) => {
+      const link = e.target.closest("a");
+      if (!link) return;
+      e.preventDefault();
+      const id = link.getAttribute("href").slice(1);
+      if (id === "top") window.scrollTo({ top: 0, behavior: "instant" });
+      else document.getElementById(id)?.scrollIntoView({ behavior: "instant" });
+    });
   }
 
   // Month lists show "04 April". Typing picks a month by its number (4 or 04) or by its name (apr).
@@ -504,12 +513,17 @@
     if (e.target.matches?.(TYPE_BOX)) closeSuggestions(e.target);
   });
 
-  // Edit Tag: the 🔗 link is only for a content warning, so it's grayed out while the CW box is unticked.
+  // Edit Tag: the 🔗 link is only for a content warning, so it's grayed out and unticked while the CW box
+  // is unticked. Ticking CW again brings back the link as it was.
   document.querySelectorAll("[data-cw-link-box]").forEach((link) => {
     const cw = link.form.querySelector("[data-cw-box]");
+    let wanted = link.checked;
+    link.addEventListener("change", () => { wanted = link.checked; });
+    link.form.addEventListener("reset", () => { wanted = link.defaultChecked; });
     const sync = () => {
       link.disabled = !cw.checked;
-      link.closest("label").title = cw.checked ? "" : "Only a content warning can pass its warning to the tags inside it.";
+      link.checked = cw.checked && wanted;
+      link.closest("label").title = cw.checked ? "" : "Only a content warning can pass its warning to its sub-tags.";
     };
     cw.addEventListener("change", sync);
     link.form.addEventListener("reset", () => setTimeout(sync));
@@ -583,7 +597,7 @@
       const done = (choice) => {
         now.value = alias;
         remove.value = choice;
-        const what = { plain: `${count} will be tagged just ${tag}.`, child: `${alias} will be a tag of its own, inside ${tag}, on ${count}.`,
+        const what = { plain: `${count} will be tagged just ${tag}.`, child: `${alias} will be a sub-tag of ${tag}, on ${count}.`,
                        untag: `${count} will lose the tag.` }[choice];
         show(works ? `Removed when saved. ${what}` : "Removed when saved.");
         part("undo").focus();
@@ -592,7 +606,7 @@
       const them = works === 1 ? "it" : "them";
       aliasDialog.querySelector("[data-question]").textContent =
         `${count} ${works === 1 ? "is" : "are"} tagged ${alias} (${tag}). What should happen to ${them}?`;
-      const labels = { plain: `Tag ${them} just ${tag}`, child: `Make ${alias} its own tag, as a child of ${tag}`,
+      const labels = { plain: `Tag ${them} just ${tag}`, child: `Make ${alias} a sub-tag of ${tag}`,
                        untag: `Remove the tag from ${them}. Any reasons written for it are deleted.` };
       aliasDialog.querySelectorAll('[name="works"]').forEach((radio) => {
         radio.checked = radio.value === "plain";

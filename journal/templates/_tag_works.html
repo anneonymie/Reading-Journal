@@ -4,7 +4,7 @@
 <section class="tag-works-section" id="tag-works">
   <div class="category-head">
     <h2>Works with this tag <span class="count">{{ works|length }}</span></h2>
-    {% if library_count %}<a href="{{ url_for('journal.library', tag=tag.id) }}">Show in library{% if has_children %}, with the tags inside it ({{ library_count }}){% endif %}</a>{% endif %}
+    {% if library_count %}<a href="{{ url_for('journal.library', tag=tag.id) }}">Show in library{% if has_children %}, with its sub-tags ({{ library_count }}){% endif %}</a>{% endif %}
   </div>
   <form class="work-add" method="post" action="{{ url_for('journal.tag_work_add', tag_id=tag.id) }}" data-swap="#tag-works">
     <label for="work-input" class="visually-hidden">Add {{ tag.name }} to a work</label>

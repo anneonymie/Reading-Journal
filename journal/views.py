@@ -190,7 +190,7 @@ def library():
     valid = {r["code"] for r in c.execute("SELECT code FROM status")}
     if status not in valid:
         status = None
-    # Filter by a tag (with the tags inside it), or by one alias: only works added by that alias.
+    # Filter by a tag (with its sub-tags), or by one alias: only works added by that alias.
     tag, alias, tagged, args, keep = None, None, "1", (), {}
     found = find_alias(clean_tag_name(request.args.get("alias"))) if request.args.get("alias") else None
     if found:
@@ -206,8 +206,10 @@ def library():
         """SELECT w.id, w.title, f.label AS format_label, i.file_path AS cover_path,
                   cs.status_code, s.label AS status_label, w.progress_current, w.length_total,
                   u.abbrev AS unit_abbrev,
-                  max(w.updated_at, coalesce((SELECT max(posted_at) FROM journal_entry
-                                              WHERE work_id = w.id), '')) AS last_active
+                  -- Reading activity: the newest journal entry (status changes included) or progress
+                  -- change, or adding the work. Other edits don't count.
+                  max(w.created_at, coalesce(w.progress_changed_at, ''),
+                      coalesce((SELECT max(posted_at) FROM journal_entry WHERE work_id = w.id), '')) AS last_active
            FROM work w
            JOIN format f ON f.code = w.format_code
            JOIN progress_unit u ON u.code = w.length_unit
@@ -872,9 +874,12 @@ def tags_suggest():
 
 
 def work_tags(work_id):
+    # The order goes on the outer query: SQLite doesn't keep an inner query's order through a join.
     return db().execute(f"""SELECT x.*, p.name AS parent_name FROM ({TAG_SELECT}
-                                JOIN work_tag wt ON wt.tag_id = t.id AND wt.work_id = ? ORDER BY {CATEGORY_ORDER}) x
-                            LEFT JOIN tag p ON p.id = x.parent_id""", (work_id,)).fetchall()
+                                JOIN work_tag wt ON wt.tag_id = t.id AND wt.work_id = ?) x
+                            LEFT JOIN tag p ON p.id = x.parent_id
+                            ORDER BY x.category_position IS NULL, x.category_position, x.name COLLATE NOCASE""",
+                        (work_id,)).fetchall()
 
 
 def cw_tag_names():
@@ -1098,10 +1103,10 @@ def read_parent(c, tag):
     note = (lambda msg: None) if request.headers.get("X-Partial") else flash
     parent_id = find_tag(raw)
     if parent_id is None:
-        note(f"Created the tag {raw}, with {tag['name']} inside it.")
+        note(f"Created the tag {raw}, with {tag['name']} as a sub-tag.")
         return c.execute("INSERT INTO tag(name) VALUES (?)", (raw,)).lastrowid
     if c.execute("SELECT 1 FROM tag_ancestor WHERE tag_id = ? AND ancestor_id = ?", (parent_id, tag["id"])).fetchone():
-        note(f"{tag['name']} can't go inside itself or a tag inside it, so the parent tag wasn't changed.")
+        note(f"{tag['name']} can't go inside itself or one of its sub-tags, so the parent tag wasn't changed.")
         return tag["parent_id"]
     return parent_id
 
@@ -1154,7 +1159,7 @@ def read_alias_changes(tag):
 
 
 def remove_alias(c, tag_id, name, category_id, alias, works):
-    """Remove an alias. Its works become tagged with just the tag (plain), with a new child tag
+    """Remove an alias. Its works become tagged with just the tag (plain), with a new sub-tag
     named after the alias (child), or lose the tag (untag)."""
     if works == "child" and alias.casefold() == name.casefold():   # the tag itself is taking this name
         works = "plain"
@@ -1170,7 +1175,7 @@ def remove_alias(c, tag_id, name, category_id, alias, works):
                   (child_id, tag_id))
         c.executemany("UPDATE work_tag SET tag_id = ? WHERE tag_id = ? AND work_id = ?",
                       [(child_id, tag_id, w) for w in tagged])
-        flash(f"{alias} is now a tag of its own, inside {name}.")
+        flash(f"{alias} is now a sub-tag of {name}.")
 
 
 def finish_alias_rename(c, name, interim, new):
@@ -1252,7 +1257,7 @@ def tag_merge_page(tag_id):
 
 
 def merge_tag(c, target_id, other_id):
-    """Fold one tag into another: its works, images, aliases and child tags move over,
+    """Fold one tag into another: its works, images, aliases and sub-tags move over,
     a CW, description or category fills in what the target lacks, and its name becomes an alias.
     Its works keep showing the name they had, e.g. "Danmei (Boys' Love)"."""
     target = c.execute("SELECT * FROM tag WHERE id = ?", (target_id,)).fetchone()

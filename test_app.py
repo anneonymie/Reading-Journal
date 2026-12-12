@@ -806,7 +806,7 @@ def test_remove_alias_works_choices():
     a.client.post(f"/works/{w1}/tags/{bl}", data={"category": str(cat), "cw": "1", "reason": "the sword scene"})
     # its own tag: a child in the same category, on the same works with their reasons and content warning
     r = edit_tag(a, bl, cw="1", **alias_change("Danmei", remove="child"))
-    assert "Danmei is now a tag of its own, inside Boys&#39; Love." in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Danmei is now a sub-tag of Boys&#39; Love." in a.client.get(r.headers["Location"]).get_data(as_text=True)
     danmei = tag_id(a, "Danmei")
     assert a.one("SELECT parent_id || '|' || category_id FROM tag WHERE id = ?", (danmei,)) == f"{bl}|{cat}"
     assert work_tag_names(a, w1) == ["Danmei"] and work_tag_names(a, w2) == ["Danmei"]
@@ -1066,7 +1066,23 @@ def test_work_page_jump_buttons():
     a = App()
     wid = a.add_work()
     page = a.client.get(f"/works/{wid}").get_data(as_text=True)
-    assert 'href="#journal-heading"' in page and 'href="#composer"' in page and "data-jump hidden" in page
+    assert 'href="#top"' in page and 'href="#composer"' in page and "data-jump hidden" in page
+
+def test_work_tags_sorted_by_category():
+    a = App()
+    wid = a.add_work()
+    names = ["Tiny Dragons", "Slow Burn", "Japanese", "Horror", "Fantasy", "Workplace", "Mafia", "Enemies to Lovers"]
+    for name in names:
+        a.client.post(f"/works/{wid}/tags", data={"name": name})
+    expected = [r[0] for r in a.db_rows(
+        """SELECT t.name FROM work_tag wt JOIN tag t ON t.id = wt.tag_id LEFT JOIN tag_category c ON c.id = t.category_id
+           WHERE wt.work_id = ? AND t.id NOT IN (SELECT tag_id FROM tag_cw)
+           ORDER BY c.position IS NULL, c.position, t.name COLLATE NOCASE""", (wid,))]
+    assert len(expected) >= 5 and expected[-1] == "Tiny Dragons"   # uncategorized last
+    page = a.client.get(f"/works/{wid}").get_data(as_text=True)
+    cloud = re.search(r'<div class="tag-cloud">(.*?)</ul>', page, re.S).group(1)
+    shown = [re.sub(r"<.*", "", s).strip() for s in re.findall(r'<summary class="chip[^>]*>(.*?)</summary>', cloud, re.S)]
+    assert shown == expected, shown
 
 def edit_tag(a, tid, **fields):
     """Post the tag page's Edit form, keeping the current name and category unless given."""
@@ -1131,13 +1147,13 @@ def test_tag_parent():
     # a loop changes nothing, and says why
     r = edit_tag(a, gp, parent="Child")
     assert a.one("SELECT parent_id FROM tag WHERE id = ?", (gp,)) is None
-    assert "can&#39;t go inside itself or a tag inside it, so the parent tag wasn&#39;t changed" in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "can&#39;t go inside itself or one of its sub-tags, so the parent tag wasn&#39;t changed" in a.client.get(r.headers["Location"]).get_data(as_text=True)
     # a name that isn't a tag yet becomes one, uncategorized, with this tag inside it
     r = edit_tag(a, ch, parent="Brand New Parent")
     new = tag_id(a, "Brand New Parent")
     assert a.one("SELECT parent_id FROM tag WHERE id = ?", (ch,)) == new
     assert a.one("SELECT category_id FROM tag WHERE id = ?", (new,)) is None
-    assert "Created the tag Brand New Parent, with Child inside it." in a.client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Created the tag Brand New Parent, with Child as a sub-tag." in a.client.get(r.headers["Location"]).get_data(as_text=True)
     # blank takes it out
     edit_tag(a, ch, parent="")
     assert a.one("SELECT parent_id FROM tag WHERE id = ?", (ch,)) is None
@@ -1160,7 +1176,7 @@ def test_merge_tags():
     assert a.one("SELECT category_id FROM tag WHERE id = ?", (bl,)) is None and tag_id(a, "BL Stuff") == other
     page = a.client.get(r.headers["Location"]).get_data(as_text=True)
     assert "Merge into Boys&#39; Love?" in page and ">BL Stuff</a>" in page
-    assert "2 works, 1 tag inside it, aliases: Boy Stuff, content warning" in " ".join(page.split())
+    assert "2 works, 1 sub-tag, aliases: Boy Stuff, content warning" in " ".join(page.split())
     r = a.client.post(f"/tags/{bl}/merge", data={"other": [str(other)]}, follow_redirects=True)
     assert "Merged BL Stuff into Boys&#39; Love." in r.get_data(as_text=True)
     assert a.one("SELECT COUNT(*) FROM tag WHERE id = ?", (other,)) == 0
@@ -1218,7 +1234,7 @@ def test_cw_link_passes_cw_to_tags_inside():
     assert a.one("SELECT linked_from FROM tag_cw WHERE tag_id = ?", (own,)) is None   # its own CW
     assert a.one("SELECT COUNT(*) FROM cw_setting WHERE tag_id IN (?, ?)", (kid, grand)) == 0   # nothing copied
     page = a.client.get(f"/tags/{parent}").get_data(as_text=True)
-    assert "🔗 Every tag inside it is a content warning too (3 tags)." in page and "Apply CW" not in page
+    assert 'title="CW linking is on: every sub-tag is a content warning too (3)."' in page and "Apply CW" not in page
     grand_page = a.client.get(f"/tags/{grand}").get_data(as_text=True)
     assert f'(from <a href="/tags/{parent}">Parent CW</a> 🔗)' in grand_page
     assert "Parent CW" not in json.loads(re.search(r"data-cw-names='([^']*)'", grand_page).group(1))   # no need to ask
@@ -1242,10 +1258,10 @@ def test_library_filter_includes_tags_inside():
     a.client.get("/")   # clears the "Added..." messages
     outer = tag_id(a, "Outer")
     page = a.client.get(f"/?tag={outer}").get_data(as_text=True)
-    assert "Deep One" in page and "Untagged One" not in page and "or a tag inside it" in page
+    assert "Deep One" in page and "Untagged One" not in page and "or one of its sub-tags" in page
     assert 'All <span class="count">1</span>' in page
     tag_page = a.client.get(f"/tags/{outer}").get_data(as_text=True)
-    assert "Show in library, with the tags inside it (1)" in tag_page and "No works have this tag yet" in tag_page
+    assert "Show in library, with its sub-tags (1)" in tag_page and "No works have this tag yet" in tag_page
 
 def test_find_or_create_tag_from_tags_page():
     a = App()
@@ -1494,6 +1510,44 @@ def test_library_most_recent_first():
     a.post_entry(older, body="back to this one", posted_at="2099-01-01T00:00:00Z")   # a journal entry counts as activity
     page = a.client.get("/").get_data(as_text=True)
     assert page.index("Older") < page.index("Newer")
+
+def test_library_order_follows_reading_activity():
+    a = App()
+    one, two = a.add_work(title="Work One"), a.add_work(title="Work Two")
+    conn = a.db()
+    try:   # both added and last read long ago, One more recently
+        for wid, when in ((one, "2026-02-01T00:00:00Z"), (two, "2026-01-01T00:00:00Z")):
+            conn.execute("UPDATE work SET created_at = ? WHERE id = ?", (when, wid))
+            conn.execute("UPDATE journal_entry SET posted_at = ? WHERE work_id = ?", (when, wid))
+        conn.commit()
+    finally:
+        conn.close()
+    order = lambda: (lambda page: page.index("Work One") < page.index("Work Two"))(a.client.get("/").get_data(as_text=True))
+    a.client.get("/")   # clears the "Added …" messages
+    assert order()
+    # Edits that aren't reading don't move Two up: details, notes, review, tags, and deleting a status change
+    a.client.post(f"/works/{two}/edit", data={"title": "Work Two", "format_code": "manga", "length_unit": "chapter"},
+                  content_type="multipart/form-data")
+    a.client.post(f"/works/{two}/notes", data={"notes_md": "hmm"})
+    a.client.post(f"/works/{two}/review", data={"review_md": "fine", "rating": "7"})
+    a.client.post(f"/works/{two}/tags", data={"name": "Horror"})
+    a.client.post(f"/works/{two}/status", data={"status": "paused"})
+    a.client.post(f"/entries/{a.one('SELECT max(id) FROM journal_entry WHERE work_id = ?', (two,))}/delete")
+    assert a.one("SELECT updated_at > '2026-06-01' FROM work WHERE id = ?", (two,)) == 1   # it was edited
+    assert order()
+    # Changing its progress does
+    a.client.post(f"/works/{two}/progress", data={"progress": "3"})
+    assert a.one("SELECT progress_changed_at > '2026-06-01' FROM work WHERE id = ?", (two,)) == 1
+    assert not order()
+    # and so does a status change on One (it's a journal entry), made later than that
+    conn = a.db()
+    try:
+        conn.execute("UPDATE work SET progress_changed_at = '2026-06-01T00:00:00Z' WHERE id = ?", (two,))
+        conn.commit()
+    finally:
+        conn.close()
+    a.client.post(f"/works/{one}/status", data={"status": "paused"})
+    assert order()
 
 def test_missing_pages_and_bad_requests():
     a = App()
@@ -1905,6 +1959,30 @@ def test_upgrade_from_v9_journal_adds_cw_link():
         assert conn.execute(columns).fetchall() == new_conn.execute(columns).fetchall()
         for name in ("tag_cw", "image_cw", "work_cw"):
             assert squash(conn.execute(view, (name,)).fetchone()[0]) == squash(new_conn.execute(view, (name,)).fetchone()[0]), name
+    finally:
+        conn.close()
+        new_conn.close()
+
+def test_upgrade_from_v10_journal_tracks_progress_changes():
+    def old_data(conn):
+        conn.execute("""INSERT INTO work(id, title, format_code, progress_current, created_at, updated_at)
+                        VALUES (1, 'One', 'manga', 4, '2026-01-01T00:00:00Z', '2026-03-01T00:00:00Z')""")
+    a = App(old_schema="schema_v10.sql", before=old_data)
+    assert a.one("PRAGMA user_version") == V and len(backups(a)) == 1
+    assert a.one("SELECT progress_changed_at FROM work WHERE id = 1") is None   # not known yet
+    assert a.one("SELECT progress_current FROM work WHERE id = 1") == 4
+    a.client.post("/works/1/progress", data={"progress": "5"})
+    assert a.one("SELECT progress_changed_at FROM work WHERE id = 1") is not None
+    objects = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2"
+    columns = "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('work')"
+    trigger = "SELECT sql FROM sqlite_master WHERE name = 'work_progress_changed'"
+    squash = lambda sql: re.sub(r"\s+", "", sql)
+    fresh = App()
+    conn, new_conn = a.db(), fresh.db()
+    try:
+        assert conn.execute(objects).fetchall() == new_conn.execute(objects).fetchall()
+        assert conn.execute(columns).fetchall() == new_conn.execute(columns).fetchall()
+        assert squash(conn.execute(trigger).fetchone()[0]) == squash(new_conn.execute(trigger).fetchone()[0])
     finally:
         conn.close()
         new_conn.close()

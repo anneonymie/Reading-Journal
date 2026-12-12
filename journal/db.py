@@ -14,7 +14,7 @@ STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags.csv"
 STARTER_CATEGORIES_PATH = Path(__file__).resolve().parent / "starter_categories.csv"
 # The starter tags as they were in 0.6.0, for the upgrades that load them. Never edit it.
 UPGRADE_STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags_for_upgrades.json"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 MIN_SQLITE = (3, 43, 0)
 
 
@@ -185,6 +185,18 @@ def _v9_to_v10(conn):
                     GROUP BY wt.work_id""")
 
 
+def _v10_to_v11(conn):
+    # The library's order follows reading activity: journal entries and progress changes, not every edit.
+    # Existing works start with no progress date, since there's no record of when it last changed.
+    conn.execute("ALTER TABLE work ADD COLUMN progress_changed_at TEXT")
+    conn.execute("""CREATE TRIGGER work_progress_changed
+                    AFTER UPDATE OF progress_current ON work
+                    WHEN NEW.progress_current IS NOT OLD.progress_current
+                    BEGIN
+                        UPDATE work SET progress_changed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = NEW.id;
+                    END""")
+
+
 # General is the base every journal gets; the others are add-ons, each bringing its own tags.
 STARTER_PACKS = ("General", "18+ Romance", "BL", "GL")
 TAG_COLUMNS = ["Pack", "Category", "Tag", "Parent", "CW", "Aliases", "Aliases not shown on works", "Description", "Sources"]
@@ -282,7 +294,8 @@ def add_starter_tags(conn, categories, tags):
 # All steps run in one transaction, so they must use conn.execute(), never
 # conn.executescript(), which commits part-way through.
 # old_schemas/ keeps each earlier schema.sql so tests can upgrade a real old database.
-MIGRATIONS = {2: _v2_to_v3, 3: _v3_to_v4, 4: _v4_to_v5, 5: _v5_to_v6, 6: _v6_to_v7, 7: _v7_to_v8, 8: _v8_to_v9, 9: _v9_to_v10}
+MIGRATIONS = {2: _v2_to_v3, 3: _v3_to_v4, 4: _v4_to_v5, 5: _v5_to_v6, 6: _v6_to_v7, 7: _v7_to_v8, 8: _v8_to_v9, 9: _v9_to_v10,
+              10: _v10_to_v11}
 
 
 class SetupError(RuntimeError):

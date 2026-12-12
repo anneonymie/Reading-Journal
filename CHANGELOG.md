@@ -3,6 +3,15 @@ Updates to the Reading Journal app. The current app version appears at the botto
 
 ## Unreleased
 
+- Database upgrade: level 11
+- Library: works are ordered by reading activity: the newest journal entry, status change or progress change. Editing notes, tags or details no longer moves a work to the top.
+- Work pages: tags are sorted by category again.
+- Work pages: the ↑ button goes to the top of the page, and both jump buttons go there instantly instead of scrolling.
+- Tags are now called sub-tags when they sit inside another tag. Tag pages list them under "Sub-tags".
+- Tag pages: a linked content warning shows a 🔗 next to its Content warning label, with the number of sub-tags it covers on hover.
+- Edit Tag: the 🔗 Link box is unticked while the tag isn't a content warning, and comes back as it was when the box is ticked again.
+- Edit Tag and tag pop-ups: the content warning box has the ⚠ symbol next to it.
+
 ## 0.8.0 (2026-12-01)
 
 - Database upgrade: level 10

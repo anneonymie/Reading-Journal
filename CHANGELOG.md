@@ -3,6 +3,8 @@ Updates to the Reading Journal app. The current app version appears at the botto
 
 ## Unreleased
 
+## 0.9.0 (2026-12-11)
+
 - Database upgrade: level 11
 - Library: works are ordered by reading activity: the newest journal entry, status change or progress change. Editing notes, tags or details no longer moves a work to the top.
 - Work pages: tags are sorted by category again.

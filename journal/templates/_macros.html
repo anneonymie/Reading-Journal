@@ -49,3 +49,80 @@
   <div class="{{ cls }} cover-blank" aria-hidden="true"><span>{{ title }}</span></div>
 {% endif %}
 {% endmacro %}
+
+{# An image in a journal entry. Clicking it opens the image viewer. A spoilered image, or one a CW
+   blurs, starts veiled here so it never shows unblurred while the page loads; app.js keeps it up to date. #}
+{% macro shot(img, info, entry_id) -%}
+<button type="button" class="shot{% if info.blur or info.spoiler %} veiled{% endif %}" data-shot="{{ img.id }}" data-entry="{{ entry_id }}">
+  <img src="{{ info.src }}" alt="{{ img.alt_text or 'Image' }}" loading="lazy" width="{{ img.width }}" height="{{ img.height }}">
+  <span class="veil-label" data-veil-label></span>
+</button>
+{%- endmacro %}
+
+{# The image viewer: one per page, filled in by app.js. Its edits save straight away. #}
+{% macro image_viewer() -%}
+<dialog class="viewer" data-viewer aria-label="Image viewer">
+  <div class="viewer-stage">
+    <button type="button" class="viewer-nav" data-viewer-prev aria-label="Previous image" title="Previous image (←)">‹</button>
+    <figure class="viewer-figure">
+      <button type="button" class="viewer-picture" data-viewer-picture>
+        <img data-viewer-img alt="">
+        <span class="veil-label" data-veil-label></span>
+      </button>
+      <figcaption class="prose viewer-caption" data-viewer-caption></figcaption>
+    </figure>
+    <button type="button" class="viewer-nav" data-viewer-next aria-label="Next image" title="Next image (→)">›</button>
+  </div>
+  <aside class="viewer-side">
+    <div class="viewer-top">
+      <span class="viewer-where" data-viewer-where></span>
+      <button type="button" class="viewer-close" data-viewer-close aria-label="Close" title="Close (Esc)">×</button>
+    </div>
+    <button type="button" class="secondary small star-button" data-viewer-star aria-pressed="false"></button>
+
+    <div class="viewer-block" data-viewer-caption-edit>
+      <h3>Caption</h3>
+      <form class="stack" data-caption-form>
+        <textarea name="caption_md" rows="3" aria-label="Caption" placeholder="Add a caption (Markdown works)" data-ctrl-enter></textarea>
+        <div class="actions">
+          <button type="submit" class="small">Save caption</button>
+          <span class="hint" data-caption-status role="status"></span>
+        </div>
+      </form>
+    </div>
+
+    <div class="viewer-block">
+      <h3>Content warnings</h3>
+      <p class="hint">The work's content warnings come first. Click one to give it to this image.</p>
+      <ul class="chips" data-viewer-cws></ul>
+      <form class="tag-add" data-image-tag-form data-cw-only>
+        <label for="image-cw-input" class="visually-hidden">Add another content warning to this image</label>
+        <div class="tag-input-wrap">
+          <input id="image-cw-input" name="name" maxlength="100" autocomplete="off" placeholder="Another content warning"
+                 data-tag-input data-image="" data-cw="1" data-no-create>
+        </div>
+      </form>
+    </div>
+
+    <div class="viewer-block">
+      <h3>Tags</h3>
+      <ul class="chips" data-viewer-tags></ul>
+      <form class="tag-add" data-image-tag-form data-any-tag>
+        <label for="image-tag-input" class="visually-hidden">Add a tag to this image</label>
+        <div class="tag-input-wrap">
+          <input id="image-tag-input" name="name" maxlength="100" autocomplete="off" placeholder="Add a tag" data-tag-input data-image="">
+        </div>
+      </form>
+    </div>
+
+    <div class="viewer-block">
+      <label class="check"><input type="checkbox" data-viewer-flag="spoiler"> Spoiler</label>
+      <div data-viewer-override-block>
+        <label class="check"><input type="checkbox" data-viewer-flag="blur_override"> Blur override</label>
+        <p class="hint" data-viewer-override-hint></p>
+      </div>
+      <p class="hint" data-viewer-own-cw></p>
+    </div>
+  </aside>
+</dialog>
+{%- endmacro %}

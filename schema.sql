@@ -106,7 +106,10 @@ CREATE TABLE image (
     height        INTEGER,
     original_name TEXT,
     alt_text      TEXT,
-    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    caption_md    TEXT,                    -- shown with the image wherever it appears
+    spoiler       INTEGER NOT NULL DEFAULT 0 CHECK (spoiler IN (0,1)),        -- blurred, labeled Spoiler
+    blur_override INTEGER NOT NULL DEFAULT 0 CHECK (blur_override IN (0,1))   -- cancels blur inherited from its work's CWs
 ) STRICT;
 
 -- ============================================================
@@ -397,14 +400,38 @@ CREATE TABLE journal_entry_image (
     PRIMARY KEY (entry_id, image_id)
 ) STRICT;
 
--- Gallery: highlighted images per work
+-- Highlights: starred images per work, in the order shown at the top of the work's page.
+-- The app only stars images from the work's own journal.
 CREATE TABLE work_gallery (
     work_id    INTEGER NOT NULL REFERENCES work(id) ON DELETE CASCADE,
     image_id   INTEGER NOT NULL REFERENCES image(id) ON DELETE CASCADE,
     position   INTEGER NOT NULL DEFAULT 0,
-    caption_md TEXT,
     PRIMARY KEY (work_id, image_id)
 ) STRICT;
+
+-- An image leaves a work's highlights once no entry in that work's journal has it.
+-- Removing it from an entry:
+CREATE TRIGGER journal_image_removed
+AFTER DELETE ON journal_entry_image
+BEGIN
+    DELETE FROM work_gallery
+    WHERE image_id = OLD.image_id
+      AND work_id = (SELECT work_id FROM journal_entry WHERE id = OLD.entry_id)
+      AND NOT EXISTS (SELECT 1 FROM journal_entry_image ji JOIN journal_entry e ON e.id = ji.entry_id
+                      WHERE ji.image_id = OLD.image_id AND e.work_id = work_gallery.work_id);
+END;
+
+-- Deleting the entry (its images go with it, so this runs first, while they can still be found):
+CREATE TRIGGER journal_entry_highlights_deleted
+BEFORE DELETE ON journal_entry
+BEGIN
+    DELETE FROM work_gallery
+    WHERE work_id = OLD.work_id
+      AND image_id IN (SELECT image_id FROM journal_entry_image WHERE entry_id = OLD.id)
+      AND NOT EXISTS (SELECT 1 FROM journal_entry_image ji JOIN journal_entry e ON e.id = ji.entry_id
+                      WHERE ji.image_id = work_gallery.image_id AND e.work_id = OLD.work_id
+                        AND e.id <> OLD.id);
+END;
 
 -- ============================================================
 -- Tags (one shared pool for works and images)
@@ -562,18 +589,32 @@ CREATE TABLE image_tag (
 
 CREATE INDEX image_tag_tag ON image_tag(tag_id);
 
--- CW display for any image: blur/badge if any of its tags is a CW, of its own or through a
--- linked tag above it (tag_cw). Every screen that shows an image reads this, so the setting
--- is consistent everywhere.
+-- CW display for any image. An image has the CWs of its own tags. While safe mode is on
+-- (app_setting 'safe_mode' = '1'), it also has the CWs of every work whose journal has it (covers
+-- don't), and its blur_override cancels the blur those give. Every screen that shows an image
+-- reads this, so the setting is consistent everywhere.
 CREATE VIEW image_cw AS
-SELECT it.image_id,
-       MAX(cw.blur)  AS blur,
-       MAX(cw.badge) AS badge,
-       group_concat(DISTINCT t.name) AS cw_tags
-FROM image_tag it
-JOIN tag_cw cw ON cw.tag_id = it.tag_id
-JOIN tag t     ON t.id = it.tag_id
-GROUP BY it.image_id;
+WITH cws(image_id, blur, badge, name) AS (
+    SELECT it.image_id, cw.blur, cw.badge, t.name
+    FROM image_tag it
+    JOIN tag_cw cw ON cw.tag_id = it.tag_id
+    JOIN tag t     ON t.id = it.tag_id
+    UNION ALL
+    SELECT ji.image_id, CASE WHEN i.blur_override = 1 THEN 0 ELSE cw.blur END, cw.badge, t.name
+    FROM journal_entry_image ji
+    JOIN image i         ON i.id = ji.image_id
+    JOIN journal_entry e ON e.id = ji.entry_id
+    JOIN work_tag wt     ON wt.work_id = e.work_id
+    JOIN tag_cw cw       ON cw.tag_id = wt.tag_id
+    JOIN tag t           ON t.id = wt.tag_id
+    WHERE EXISTS (SELECT 1 FROM app_setting WHERE key = 'safe_mode' AND value = '1')
+)
+SELECT image_id,
+       MAX(blur)  AS blur,
+       MAX(badge) AS badge,
+       group_concat(DISTINCT name) AS cw_tags
+FROM cws
+GROUP BY image_id;
 
 -- Same for works (CW badges on library cards and work pages)
 CREATE VIEW work_cw AS
@@ -749,4 +790,4 @@ CREATE TABLE app_setting (
 ) STRICT;
 
 -- Schema version, for future migrations
-PRAGMA user_version = 11;
+PRAGMA user_version = 13;

@@ -11,7 +11,7 @@ from flask import (Blueprint, abort, current_app, flash, g, jsonify, redirect, r
 
 from .db import connect
 from .images import ImageError, store_image
-from .text import now_utc, parse_utc
+from .text import now_utc, parse_utc, render_markdown
 
 bp = Blueprint("journal", __name__)
 
@@ -495,7 +495,8 @@ def render_work(work_id, composer=None, errors=None, status=200):
                     else f"{work['progress_current']:g}", "posted_at": ""}
     return render_template("work.html", work=work, alt_titles=alt_titles, creators=creators,
                            publishers=work_publishers(work_id), work_sources=work_sources(work_id),
-                           entries=entries, images=images,
+                           entries=entries, images=images, image_data=image_data(work_id),
+                           highlights=highlight_order(work_id), work_cws=work_cws(work_id),
                            tags=work_tags(work_id), reasons=work_tag_reasons(work_id),
                            shown_as=work_tag_aliases(work_id), categories=categories(), cw_names=cw_tag_names(),
                            open_tag=request.args.get("open_tag", type=int),
@@ -735,6 +736,150 @@ def entry_delete(entry_id):
     return redirect(back)
 
 
+# ------------------------------------------------------------------ images: viewer and highlights
+
+def safe_mode_on():
+    """Safe mode: images also take their work's CWs (the image_cw view reads the same setting)."""
+    row = db().execute("SELECT value FROM app_setting WHERE key = 'safe_mode'").fetchone()
+    return bool(row and row[0] == "1")
+
+
+@bp.app_context_processor
+def safe_mode_for_templates():
+    return {"safe_mode": safe_mode_on()}
+
+
+@bp.post("/safe-mode")
+def safe_mode_toggle():
+    on = not safe_mode_on()
+    with db() as c:
+        c.execute("""INSERT INTO app_setting(key, value) VALUES ('safe_mode', ?)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value""", ("1" if on else "0",))
+    flash("Safe mode is now on. Every image has the same content warnings as its work, unless its blur override is on."
+          if on else "Safe mode is now off. Images are blurred only by their own content warning tags.")
+    back = request.form.get("back") or ""
+    # Only back to a page of this journal.
+    return redirect(back if back.startswith("/") and not back.startswith("//") else url_for(".library"))
+
+
+# The images in a work's journal (an image pasted into two entries is listed once).
+WORK_IMAGES = """SELECT DISTINCT ji.image_id FROM journal_entry_image ji
+                 JOIN journal_entry je ON je.id = ji.entry_id WHERE je.work_id = ?"""
+
+
+def image_data(work_id, only=None):
+    """Everything the image viewer needs for the images in a work's journal, by image id.
+    only: just this image. blur comes from the image_cw view, the one rule every screen follows;
+    inherited says whether the work's CWs blur it in safe mode (always False with safe mode off),
+    which is what the blur override cancels."""
+    c = db()
+    ids = f"SELECT image_id FROM ({WORK_IMAGES})" + (" WHERE image_id = ?" if only else "")
+    args = (work_id, only) if only else (work_id,)
+    starred = {r[0] for r in c.execute("SELECT image_id FROM work_gallery WHERE work_id = ?", (work_id,))}
+    data = {}
+    for r in c.execute(f"""SELECT i.id, i.file_path, i.width, i.height, i.caption_md, i.spoiler, i.blur_override,
+                                  coalesce(cw.blur, 0) AS blur, cw.cw_tags
+                           FROM image i LEFT JOIN image_cw cw ON cw.image_id = i.id
+                           WHERE i.id IN ({ids})""", args):
+        data[r["id"]] = {
+            "id": r["id"], "src": url_for(".media", rel=r["file_path"]), "width": r["width"], "height": r["height"],
+            "caption_md": r["caption_md"] or "", "caption_html": str(render_markdown(r["caption_md"] or "")),
+            "spoiler": bool(r["spoiler"]), "blur_override": bool(r["blur_override"]), "starred": r["id"] in starred,
+            "blur": bool(r["blur"]), "cw_tags": sorted((r["cw_tags"] or "").split(",")) if r["cw_tags"] else [],
+            "inherited": False, "tags": []}
+    for r in c.execute(f"""SELECT ji.image_id FROM journal_entry_image ji
+                           JOIN journal_entry je ON je.id = ji.entry_id
+                           JOIN work_tag wt ON wt.work_id = je.work_id
+                           JOIN tag_cw cw ON cw.tag_id = wt.tag_id AND cw.blur = 1
+                           WHERE ji.image_id IN ({ids}) GROUP BY ji.image_id""", args) if safe_mode_on() else ():
+        data[r[0]]["inherited"] = True
+    for r in c.execute(f"""SELECT it.image_id, t.id, t.name, t.color, t.is_cw FROM image_tag it
+                           JOIN ({TAG_SELECT}) t ON t.id = it.tag_id
+                           WHERE it.image_id IN ({ids}) ORDER BY t.name COLLATE NOCASE""", args):
+        data[r[0]]["tags"].append({"id": r[1], "name": r[2], "color": r[3], "is_cw": bool(r[4])})
+    return data
+
+
+def highlight_order(work_id):
+    return [r[0] for r in db().execute(
+        "SELECT image_id FROM work_gallery WHERE work_id = ? ORDER BY position, rowid", (work_id,))]
+
+
+def get_work_image_or_404(work_id, image_id):
+    """An image from this work's journal; the viewer only edits those."""
+    get_work_or_404(work_id)
+    if not db().execute(f"SELECT 1 FROM ({WORK_IMAGES}) WHERE image_id = ?", (work_id, image_id)).fetchone():
+        abort(404)
+
+
+def work_cws(work_id):
+    """The work's CW tags, offered first when giving an image a CW."""
+    return [{"id": t["id"], "name": t["name"], "color": t["color"]} for t in work_tags(work_id) if t["is_cw"]]
+
+
+def image_reply(work_id, image_id):
+    """The changed image, the highlights in order and the work's CWs, for the viewer and the Highlights strip."""
+    return jsonify(image=image_data(work_id, only=image_id)[image_id], highlights=highlight_order(work_id),
+                   work_cws=work_cws(work_id))
+
+
+@bp.post("/works/<int:work_id>/images/<int:image_id>")
+def image_update(work_id, image_id):
+    """The viewer's switches and caption. Only the fields sent are changed."""
+    get_work_image_or_404(work_id, image_id)
+    f = request.form
+    with db() as c:
+        if "caption_md" in f:
+            c.execute("UPDATE image SET caption_md = ? WHERE id = ?", (f["caption_md"].strip() or None, image_id))
+        for field in ("spoiler", "blur_override"):
+            if field in f:
+                c.execute(f"UPDATE image SET {field} = ? WHERE id = ?", (int(f[field] == "1"), image_id))
+        if "starred" in f:
+            if f["starred"] == "1":
+                # A new highlight goes at the end of the strip.
+                c.execute("""INSERT OR IGNORE INTO work_gallery(work_id, image_id, position)
+                             SELECT ?, ?, coalesce(MAX(position), -1) + 1 FROM work_gallery WHERE work_id = ?""",
+                          (work_id, image_id, work_id))
+            else:
+                c.execute("DELETE FROM work_gallery WHERE work_id = ? AND image_id = ?", (work_id, image_id))
+    return image_reply(work_id, image_id)
+
+
+@bp.post("/works/<int:work_id>/images/<int:image_id>/tags")
+def image_tag_add(work_id, image_id):
+    get_work_image_or_404(work_id, image_id)
+    name = clean_tag_name(request.form.get("name"))
+    if name and request.form.get("cw") == "1":   # the CW box only adds tags that are content warnings
+        tag_id = find_tag(name)
+        if tag_id is None or not get_tag_or_404(tag_id)["is_cw"]:
+            return jsonify(error=f"{name} isn't a content warning. Tick “Make this tag a Content Warning” "
+                                 f"on its tag page first, or add it under Tags."), 400
+    if name:
+        with db() as c:
+            c.execute("INSERT OR IGNORE INTO image_tag(image_id, tag_id) VALUES (?, ?)",
+                      (image_id, find_or_create_tag(c, name)))
+    return image_reply(work_id, image_id)
+
+
+@bp.post("/works/<int:work_id>/images/<int:image_id>/tags/<int:tag_id>/remove")
+def image_tag_remove(work_id, image_id, tag_id):
+    get_work_image_or_404(work_id, image_id)
+    with db() as c:
+        c.execute("DELETE FROM image_tag WHERE image_id = ? AND tag_id = ?", (image_id, tag_id))
+    return image_reply(work_id, image_id)
+
+
+@bp.post("/works/<int:work_id>/highlights/order")
+def highlights_order(work_id):
+    """Dragging highlights into a new order. Ids that aren't this work's highlights are ignored."""
+    get_work_or_404(work_id)
+    with db() as c:
+        c.executemany("UPDATE work_gallery SET position = ? WHERE work_id = ? AND image_id = ?",
+                      [(pos, work_id, int(i)) for pos, i in enumerate(request.form.getlist("image"))
+                       if i.isdigit()])
+    return jsonify(highlights=highlight_order(work_id))
+
+
 # ------------------------------------------------------------------ tags
 
 UNCATEGORIZED_COLOR = "#808080"
@@ -747,7 +892,7 @@ TAG_SELECT = """SELECT t.id, t.name, t.description_md, t.category_id, t.parent_i
                        coalesce(c.name, 'Uncategorized') AS category_name,
                        coalesce(c.color, '#808080') AS color, c.position AS category_position,
                        cw.tag_id IS NOT NULL AS is_cw, own.tag_id IS NOT NULL AS own_cw,
-                       coalesce(own.link_children, 0) AS cw_link,
+                       coalesce(own.link_children, 0) AS cw_link, coalesce(own.blur, 1) AS own_blur, cw.blur,
                        (SELECT name FROM tag WHERE id = cw.linked_from) AS cw_from, cw.linked_from AS cw_from_id
                 FROM tag t LEFT JOIN tag_category c ON c.id = t.category_id
                 LEFT JOIN cw_setting own ON own.tag_id = t.id
@@ -870,6 +1015,12 @@ def tags_suggest():
         return jsonify(suggest_tags(q, exclude=inside, extras=False))
     work = request.args.get("work", "")
     on_work = ids("SELECT tag_id FROM work_tag WHERE work_id = ?", work) if work.isdigit() else ()
+    image = request.args.get("image", "")
+    if image.isdigit():   # tagging an image in the viewer
+        on_work = ids("SELECT tag_id FROM image_tag WHERE image_id = ?", image)
+    if request.args.get("cw") == "1":   # the viewer's CW box: content warnings only
+        not_cw = {r[0] for r in db().execute("SELECT id FROM tag WHERE id NOT IN (SELECT tag_id FROM tag_cw)")}
+        return jsonify(suggest_tags(q, exclude=not_cw, on_work=on_work, extras=False))
     return jsonify(suggest_tags(q, on_work=on_work))
 
 
@@ -916,12 +1067,15 @@ def after_work_tags(work_id, open_tag=None):
     return redirect(url_for(".work_page", work_id=work_id, **({"open_tag": open_tag} if open_tag else {})) + "#tags")
 
 
-def set_cw(c, tag_id, on, link=None):
-    """A tag's own CW. link (Edit Tag only) turns its 🔗 link on or off; a tag that isn't a CW has none."""
+def set_cw(c, tag_id, on, link=None, blur=None):
+    """A tag's own CW. link and blur (Edit Tag only) turn its 🔗 link and its image blur on or off;
+    a tag that isn't a CW has neither."""
     if on:
         c.execute("INSERT OR IGNORE INTO cw_setting(tag_id) VALUES (?)", (tag_id,))
         if link is not None:
             c.execute("UPDATE cw_setting SET link_children = ? WHERE tag_id = ?", (int(link), tag_id))
+        if blur is not None:
+            c.execute("UPDATE cw_setting SET blur = ? WHERE tag_id = ?", (int(blur), tag_id))
     else:
         c.execute("DELETE FROM cw_setting WHERE tag_id = ?", (tag_id,))
 
@@ -1203,7 +1357,8 @@ def tag_update(tag_id):
     to_merge = []
     with db() as c:
         parent_id = read_parent(c, tag) if "parent" in request.form else tag["parent_id"]
-        set_cw(c, tag_id, request.form.get("cw") == "1", link=request.form.get("cw_link") == "1")
+        set_cw(c, tag_id, request.form.get("cw") == "1", link=request.form.get("cw_link") == "1",
+               blur=request.form.get("cw_blur") == "1" if "cw_blur_sent" in request.form else None)
         c.executemany("UPDATE tag_alias SET show_on_works = ? WHERE alias = ?", [(on, a) for a, on in shows])
         for alias, works in removals:
             remove_alias(c, tag_id, name, category_id, alias, works)

@@ -283,6 +283,92 @@ legend { font-family: var(--display); font-weight: 700; padding: 0 .4rem; }
 .shots img { display: block; width: 100%; height: 100%; max-height: 520px; object-fit: cover; border-radius: 8px; background: var(--surface); }
 .shots.single img { object-fit: contain; height: auto; }
 
+/* ---------- images: small images, the veil, Highlights and the viewer */
+/* A small image is a button that opens the viewer. */
+.shot {
+  display: block; position: relative; padding: 0; min-height: 0; border: 0; border-radius: 8px;
+  background: var(--surface); overflow: hidden; cursor: zoom-in; width: 100%;
+}
+.shot:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+/* Spoilered, or blurred by a CW: blurred, with a label on top saying why. */
+.veil-label {
+  display: none; position: absolute; inset: 0; margin: auto; width: max-content; max-width: 90%; height: max-content;
+  padding: .2rem .7rem; border-radius: 999px; background: rgb(0 0 0 / .65); color: #fff;
+  font: 600 .85rem/1.4 var(--body); text-align: center;
+}
+.veiled .veil-label { display: block; }
+.veiled img { filter: blur(22px); transform: scale(1.1); }
+
+.highlights { margin: 1.25rem 0 1rem; }
+.highlights-head { display: flex; align-items: baseline; gap: 1rem; margin-bottom: .4rem; }
+.highlights-head h2 { font-size: 1.05rem; margin: 0; }
+.highlights-strip {
+  list-style: none; margin: 0; padding: 0 0 .4rem; display: flex; gap: .5rem;
+  overflow-x: auto; scroll-snap-type: x proximity;
+}
+.highlights-strip li { flex: none; scroll-snap-align: start; }
+.highlights-strip .shot { width: auto; height: 110px; }
+.highlights-strip img { display: block; height: 110px; width: auto; max-width: 220px; object-fit: cover; }
+.highlights-strip.expanded { flex-wrap: wrap; overflow-x: visible; }
+.highlights-strip .sortable-ghost { opacity: .4; }
+
+.viewer {
+  width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0;
+  background: rgb(10 11 16 / .97); color: #fff; overflow: hidden;
+}
+.viewer[open] { display: grid; grid-template-columns: minmax(0, 1fr) 20rem; grid-template-rows: minmax(0, 1fr); }
+.viewer::backdrop { background: rgb(0 0 0 / .5); }
+.viewer-stage { display: flex; align-items: center; gap: .5rem; padding: 1rem; min-height: 0; }
+.viewer-figure { flex: 1; margin: 0; height: 100%; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .6rem; }
+.viewer-picture {
+  position: relative; padding: 0; min-height: 0; border: 0; border-radius: 6px; background: none;
+  overflow: hidden; cursor: default; max-width: 100%; min-height: 0; flex: 0 1 auto;
+}
+.viewer-picture.veiled, .viewer-picture[title="Click to blur again"] { cursor: pointer; }
+.viewer-picture img { display: block; max-width: 100%; max-height: calc(100dvh - 8rem); object-fit: contain; }
+.viewer-caption { color: #e6e8ef; max-width: 60ch; text-align: center; }
+.viewer-caption a { color: inherit; }
+.viewer-nav {
+  flex: none; width: 3rem; height: 3rem; padding: 0; font-size: 2rem; line-height: 1;
+  background: rgb(255 255 255 / .1); border-color: transparent; color: #fff;
+}
+.viewer-nav:disabled { opacity: .25; cursor: default; }
+.viewer-side {
+  background: var(--surface); color: var(--ink); padding: 1rem; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 1rem;
+}
+.viewer-top { display: flex; align-items: center; gap: .5rem; }
+.viewer-where { flex: 1; color: var(--ink-soft); font-size: .9rem; }
+.viewer-close { min-height: 0; width: 2.2rem; height: 2.2rem; padding: 0; font-size: 1.4rem; background: none; color: var(--ink); border-color: var(--line); }
+.star-button { align-self: flex-start; }
+.star-button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+.viewer-block { display: flex; flex-direction: column; gap: .5rem; }
+.viewer-block h3 { margin: 0; font-size: .95rem; }
+.viewer-block .tag-input-wrap { max-width: none; }
+.viewer-block [hidden] { display: none; }
+.chip-remove {
+  min-height: 0; padding: 0 .1rem; border: 0; background: none; color: var(--ink-soft);
+  font-size: 1rem; line-height: 1; font-weight: 400;
+}
+.chip a { color: inherit; text-decoration: none; }
+/* A content warning switch in the viewer: faint until the image has it. */
+.cw-toggle { min-height: 0; font-weight: 500; }
+.cw-toggle[aria-pressed="false"] { background: transparent; border-style: dashed; color: var(--ink-soft); }
+.cw-toggle[aria-pressed="false"]::before { opacity: .5; }
+
+/* Safe mode lock, next to Add Work */
+.safe-mode { display: inline-flex; margin: 0; }
+.safe-mode-button {
+  min-height: 2rem; width: 2rem; padding: 0; font-size: 1.05rem; line-height: 1;
+  background: transparent; border-color: var(--line); color: var(--ink);
+}
+.safe-mode-button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+@media (max-width: 760px) {
+  .viewer[open] { grid-template-columns: 1fr; grid-template-rows: minmax(0, 60dvh) auto; overflow-y: auto; }
+  .viewer-side { overflow: visible; }
+  .viewer-nav { width: 2.2rem; }
+}
+
 .composer { margin-top: 1.25rem; background: var(--surface); border-radius: var(--radius); padding: .75rem; border: 2px solid var(--ink); }
 .composer textarea { border: 0; padding: .4rem; background: transparent; min-height: 5rem; }
 .composer textarea:focus-visible { outline: none; }

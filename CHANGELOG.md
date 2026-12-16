@@ -3,6 +3,19 @@ Updates to the Reading Journal app. The current app version appears at the botto
 
 ## Unreleased
 
+- Database upgrade: level 13
+
+### Images
+- Work pages: clicking an image opens it in an image viewer. The arrow keys move through every image in the work's journal, and the viewer shows which entry each one came from.
+- Image viewer: images can have a caption, written in Markdown.
+- Image viewer: images can be tagged with the same tags as works.
+- Work pages: starring an image in the image viewer adds it to Highlights at the top of the page. The row scrolls sideways, Show all expands it, and highlights can be dragged into order.
+- Image viewer: images can be marked as a spoiler, which blurs them until clicked.
+- Image viewer: images can be given content warnings, with the work's content warnings offered first. Adding one the work doesn't have asks whether to add it to the work too.
+- Images are blurred by their own content warnings when those are set to blur.
+- Added safe mode, switched with the 🔒 next to Add Work. While it's on, every image also has its work's content warnings, except images with the Blur override switch on.
+- Edit Tag: content warnings have a Blur switch, to choose which ones blur images.
+
 ## 0.9.0 (2026-12-11)
 
 - Database upgrade: level 11

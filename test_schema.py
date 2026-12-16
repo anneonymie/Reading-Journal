@@ -498,11 +498,64 @@ def test_progress_update_does_not_break_search():
     add_entry(db, value=5, unit="chapter")
     assert db.execute("SELECT rowid FROM work_search WHERE work_search MATCH 'manga'").fetchall() == [(1,)]
 
+def journal_image(db, entry_id, work_id, image_id):
+    db.execute("INSERT OR IGNORE INTO image(id, file_path, sha256, mime_type) VALUES (?, ?, ?, 'image/png')",
+               (image_id, f"images/{image_id}.png", f"h{image_id}"))
+    db.execute("INSERT OR IGNORE INTO journal_entry(id, work_id, body_md) VALUES (?, ?, 'x')", (entry_id, work_id))
+    db.execute("INSERT INTO journal_entry_image(entry_id, image_id) VALUES (?, ?)", (entry_id, image_id))
+
+def test_images_take_their_works_cws_only_in_safe_mode():
+    db = new_db()
+    vid = one(db, "SELECT id FROM tag WHERE name = 'Violence'")
+    journal_image(db, 1, 1, 1)
+    db.execute("INSERT INTO image(id, file_path, sha256, mime_type) VALUES (2, 'images/c.png', 'c', 'image/png')")
+    db.execute("UPDATE work SET cover_image_id = 2 WHERE id = 1")
+    assert db.execute("SELECT * FROM image_cw").fetchall() == []
+    db.execute("INSERT INTO work_tag(work_id, tag_id) VALUES (1, ?)", (vid,))
+    assert db.execute("SELECT * FROM image_cw").fetchall() == []   # safe mode is off at first
+    db.execute("INSERT INTO app_setting(key, value) VALUES ('safe_mode', '0')")
+    assert db.execute("SELECT * FROM image_cw").fetchall() == []
+    db.execute("UPDATE app_setting SET value = '1' WHERE key = 'safe_mode'")
+    assert db.execute("SELECT image_id, blur, cw_tags FROM image_cw").fetchall() == [(1, 1, "Violence")]   # not the cover
+    # The blur override cancels only the inherited blur; the CW is still listed.
+    db.execute("UPDATE image SET blur_override = 1 WHERE id = 1")
+    assert db.execute("SELECT image_id, blur, cw_tags FROM image_cw").fetchall() == [(1, 0, "Violence")]
+    # The image's own CW tag still blurs it.
+    sid = one(db, "SELECT id FROM tag WHERE name = 'Explicit Sex'")
+    db.execute("INSERT INTO image_tag VALUES (1, ?)", (sid,))
+    assert one(db, "SELECT blur FROM image_cw WHERE image_id = 1") == 1
+    # A CW set not to blur doesn't.
+    db.execute("UPDATE image SET blur_override = 0 WHERE id = 1")
+    db.execute("UPDATE cw_setting SET blur = 0")
+    assert one(db, "SELECT blur FROM image_cw WHERE image_id = 1") == 0
+
+def test_image_switches_are_on_or_off():
+    db = new_db()
+    db.execute("INSERT INTO image(id, file_path, sha256, mime_type) VALUES (1, 'images/a.png', 'h', 'image/png')")
+    assert one(db, "SELECT spoiler + blur_override FROM image WHERE id = 1") == 0
+    assert rejects(db, "UPDATE image SET spoiler = 2 WHERE id = 1")
+    assert rejects(db, "UPDATE image SET blur_override = -1 WHERE id = 1")
+
+def test_highlight_leaves_once_image_leaves_the_journal():
+    db = new_db()
+    journal_image(db, 1, 1, 1)
+    journal_image(db, 2, 1, 1)   # the same image in a second entry
+    journal_image(db, 3, 2, 1)   # and in another work
+    db.execute("INSERT INTO work_gallery(work_id, image_id) VALUES (1, 1), (2, 1)")
+    db.execute("DELETE FROM journal_entry WHERE id = 1")
+    assert db.execute("SELECT work_id FROM work_gallery ORDER BY 1").fetchall() == [(1,), (2,)]   # entry 2 still has it
+    db.execute("DELETE FROM journal_entry_image WHERE entry_id = 2")
+    assert db.execute("SELECT work_id FROM work_gallery").fetchall() == [(2,)]
+    db.execute("DELETE FROM journal_entry WHERE id = 3")
+    assert db.execute("SELECT * FROM work_gallery").fetchall() == []
+    assert one(db, "SELECT COUNT(*) FROM image") == 1   # the image itself stays
+
+
 def test_integrity():
     db = new_db()
     assert one(db, "PRAGMA integrity_check") == "ok"
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert one(db, "PRAGMA user_version") == 11
+    assert one(db, "PRAGMA user_version") == 13
 
 
 if __name__ == "__main__":

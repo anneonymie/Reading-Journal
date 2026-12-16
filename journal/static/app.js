@@ -384,7 +384,8 @@
     }
     if (li.dataset.onWork) {   // nothing to add: point out the tag that's already there
       input.value = "";
-      const chip = document.querySelector(`#tags [data-tag-id="${li.dataset.onWork}"]`);
+      const scope = input.closest("[data-viewer]") || document.getElementById("tags");   // an image's tags, or the work's
+      const chip = scope?.querySelector(`[data-tag-id="${li.dataset.onWork}"]`);
       if (!chip) return;
       chip.scrollIntoView({ block: "nearest" });
       chip.classList.add("spotlight");
@@ -399,7 +400,8 @@
     if (!input.matches?.(TYPE_BOX)) return;
     const q = input.value.trim().replace(/\s+/g, " ");
     const fillOnly = input.hasAttribute("data-fill-only");   // picking only fills the box in
-    const mayCreate = !fillOnly || input.hasAttribute("data-allow-new");   // offers to create a tag that isn't there yet
+    // offers to create a tag that isn't there yet (not in the viewer's content warning box)
+    const mayCreate = (!fillOnly || input.hasAttribute("data-allow-new")) && !input.hasAttribute("data-no-create");
     const ticket = ++pending;
     if (!q) { closeSuggestions(input); return; }
     await new Promise((r) => setTimeout(r, 120));   // wait for a pause in typing
@@ -432,6 +434,8 @@
     }
     const params = new URLSearchParams({ q });
     if (input.dataset.work) params.set("work", input.dataset.work);
+    if (input.dataset.image) params.set("image", input.dataset.image);
+    if (input.dataset.cw) params.set("cw", "1");
     if (input.dataset.parentFor) params.set("parent_for", input.dataset.parentFor);
     let found = [];
     try {
@@ -513,8 +517,8 @@
     if (e.target.matches?.(TYPE_BOX)) closeSuggestions(e.target);
   });
 
-  // Edit Tag: the 🔗 link is only for a content warning, so it's grayed out and unticked while the CW box
-  // is unticked. Ticking CW again brings back the link as it was.
+  // Edit Tag: the 🔗 link and Blur are only for a content warning, so they're grayed out and unticked while
+  // the CW box is unticked. Ticking CW again brings them back as they were.
   document.querySelectorAll("[data-cw-link-box]").forEach((link) => {
     const cw = link.form.querySelector("[data-cw-box]");
     let wanted = link.checked;
@@ -523,7 +527,8 @@
     const sync = () => {
       link.disabled = !cw.checked;
       link.checked = cw.checked && wanted;
-      link.closest("label").title = cw.checked ? "" : "Only a content warning can pass its warning to its sub-tags.";
+      link.closest("label").title = cw.checked ? ""
+        : link.dataset.offTitle || "Only a content warning can pass its warning to its sub-tags.";
     };
     cw.addEventListener("change", sync);
     link.form.addEventListener("reset", () => setTimeout(sync));
@@ -635,5 +640,310 @@
         fetch("/categories/order", { method: "POST", body, headers: { "X-Partial": "1" } });
       },
     });
+  }
+  // ---------- images: the viewer and Highlights (work pages)
+  // #image-data holds every image in the journal by id, and the highlights in order. Each edit in the
+  // viewer saves straight away; the server sends back the image as saved, and the page is redrawn from it.
+  const imageData = document.getElementById("image-data");
+  const viewer = document.querySelector("[data-viewer]");
+  if (imageData && viewer) {
+    const { work, images } = JSON.parse(imageData.textContent);
+    let { highlights, work_cws: workCws } = JSON.parse(imageData.textContent);
+    const part = (name) => viewer.querySelector(`[data-viewer-${name}]`);
+    const strip = document.querySelector("[data-highlights-strip]");
+    const section = document.querySelector("[data-highlights]");
+    const toggle = document.querySelector("[data-highlights-toggle]");
+    let seq = [];        // what the arrows move through: [{ id, entry }], entry null for highlights
+    let at = 0;
+    let revealed = false;   // the open image has been clicked to show it unblurred
+
+    const veiled = (img) => img.spoiler || img.blur;
+    const veilText = (img) => [img.spoiler ? "Spoiler" : "", img.blur ? `CW: ${img.cw_tags.join(", ")}` : ""]
+      .filter(Boolean).join(" · ");
+
+    // A small image (journal or Highlights): veiled with its label while spoilered or blurred.
+    const paintShot = (el, img) => {
+      el.classList.toggle("veiled", veiled(img));
+      el.querySelector("[data-veil-label]").textContent = veilText(img);
+      el.title = img.caption_md || "";
+    };
+    const paintAll = () => {
+      document.querySelectorAll("[data-shot], [data-highlight]").forEach((el) => {
+        const img = images[el.dataset.shot || el.dataset.highlight];
+        if (img) paintShot(el, img);
+      });
+    };
+
+    const drawStrip = () => {
+      if (!strip) return;
+      strip.innerHTML = "";
+      highlights.forEach((id) => {
+        const img = images[id];
+        if (!img) return;
+        const li = document.createElement("li");
+        li.dataset.id = id;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "shot";
+        button.dataset.highlight = id;
+        const pic = document.createElement("img");
+        pic.src = img.src;
+        pic.alt = "Highlight";
+        pic.loading = "lazy";
+        const label = document.createElement("span");
+        label.className = "veil-label";
+        label.dataset.veilLabel = "";
+        button.append(pic, label);
+        li.append(button);
+        strip.append(li);
+        paintShot(button, img);
+      });
+      section.hidden = highlights.length === 0;
+      requestAnimationFrame(() => {   // Show all only when the row doesn't fit already
+        toggle.hidden = !strip.classList.contains("expanded") && strip.scrollWidth <= strip.clientWidth;
+      });
+    };
+    toggle?.addEventListener("click", () => {
+      const open = strip.classList.toggle("expanded");
+      toggle.textContent = open ? "Show fewer" : "Show all";
+      toggle.setAttribute("aria-expanded", String(open));
+    });
+    window.addEventListener("resize", () => drawStrip());
+    if (strip && window.Sortable) {
+      // Drag highlights into order; the new order saves straight away.
+      Sortable.create(strip, {
+        animation: 150, delay: 150, delayOnTouchOnly: true,
+        onEnd: async () => {
+          const body = new FormData();
+          strip.querySelectorAll("li").forEach((li) => body.append("image", li.dataset.id));
+          const reply = await send(`/works/${work}/highlights/order`, body);
+          if (reply) highlights = reply.highlights.map(String);
+        },
+      });
+    }
+    highlights = highlights.map(String);
+
+    const show = () => {
+      const { id, entry } = seq[at];
+      const img = images[id];
+      const picture = part("picture");
+      part("img").src = img.src;
+      part("img").alt = img.caption_md || "Image";
+      picture.classList.toggle("veiled", veiled(img) && !revealed);
+      picture.querySelector("[data-veil-label]").textContent = veilText(img);
+      picture.title = veiled(img) ? (revealed ? "Click to blur again" : "Click to show") : "";
+      part("caption").innerHTML = img.caption_html;   // rendered by the server, raw HTML disabled
+      part("caption").hidden = !img.caption_md;
+      const when = entry && document.querySelector(`#entry-${entry} .entry-meta time`);
+      part("where").textContent = `${when ? `${when.textContent} · ` : "Highlights · "}${at + 1} of ${seq.length}`;
+      part("prev").disabled = at === 0;
+      part("next").disabled = at === seq.length - 1;
+      part("star").textContent = img.starred ? "★ Starred" : "☆ Star";
+      part("star").setAttribute("aria-pressed", String(img.starred));
+      part("star").title = img.starred ? "Remove from Highlights" : "Add to Highlights";
+      const caption = viewer.querySelector('[name="caption_md"]');
+      if (document.activeElement !== caption) caption.value = img.caption_md;
+      // Content warnings: the work's first, then any others the image has. Each is a switch.
+      const cws = part("cws");
+      cws.innerHTML = "";
+      const onImage = new Set(img.tags.filter((t) => t.is_cw).map((t) => t.id));
+      const offered = [...workCws, ...img.tags.filter((t) => t.is_cw && !workCws.some((w) => w.id === t.id))];
+      offered.forEach((t) => {
+        const li = document.createElement("li");
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip cw cw-toggle";
+        chip.style.setProperty("--cat", t.color);
+        chip.dataset.tagId = t.id;
+        chip.dataset.cwToggle = t.id;
+        chip.setAttribute("aria-pressed", String(onImage.has(t.id)));
+        chip.title = onImage.has(t.id) ? `Remove ${t.name} from this image` : `Give this image ${t.name}`;
+        chip.textContent = t.name;
+        li.append(chip);
+        cws.append(li);
+      });
+      const tags = part("tags");
+      tags.innerHTML = "";
+      img.tags.filter((t) => !t.is_cw).forEach((t) => {
+        const li = document.createElement("li");
+        const chip = document.createElement("span");
+        chip.className = `chip${t.is_cw ? " cw" : ""}`;
+        chip.style.setProperty("--cat", t.color);
+        chip.dataset.tagId = t.id;
+        const name = document.createElement("a");
+        name.href = `/tags/${t.id}`;
+        name.textContent = t.name;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "chip-remove";
+        remove.dataset.removeTag = t.id;
+        remove.setAttribute("aria-label", `Remove ${t.name} from this image`);
+        remove.textContent = "×";
+        chip.append(name, remove);
+        li.append(chip);
+        tags.append(li);
+      });
+      viewer.querySelectorAll("[data-image-tag-form] [data-tag-input]").forEach((box) => { box.dataset.image = id; });
+      viewer.querySelector('[data-viewer-flag="spoiler"]').checked = img.spoiler;
+      viewer.querySelector('[data-viewer-flag="blur_override"]').checked = img.blur_override;
+      // The blur override only matters when the work's CWs would blur the image.
+      part("override-block").hidden = !img.inherited;
+      part("override-hint").textContent = img.blur_override
+        ? "Safe mode is on, but this image isn't blurred by its work's content warnings."
+        : "Safe mode is on, so this image has its work's content warnings. Turn on to stop them blurring it.";
+      const own = img.tags.filter((t) => t.is_cw).map((t) => t.name);
+      part("own-cw").textContent = own.length
+        ? `Its own content warnings blur it if they're set to blur. Remove them to unblur it.`
+        : "";
+      part("own-cw").hidden = !own.length;
+    };
+
+    // A caption typed but not saved yet is saved on leaving the image, so it's never lost.
+    const keepCaption = () => {
+      const box = viewer.querySelector('[name="caption_md"]');
+      if (seq.length && box.value.trim() !== images[seq[at].id].caption_md) change("", { caption_md: box.value });
+    };
+    // Going to another image starts it veiled again, with an empty tag box.
+    const goTo = (index) => {
+      if (viewer.open) keepCaption();
+      at = index;
+      revealed = false;
+      viewer.querySelector("[data-caption-status]").textContent = "";
+      viewer.querySelector('[name="caption_md"]').blur();
+      viewer.querySelectorAll("[data-image-tag-form] [data-tag-input]").forEach((box) => { box.value = ""; });
+      show();
+    };
+    const open = (list, index) => {
+      seq = list;
+      goTo(index);
+      if (!viewer.open) viewer.showModal();
+    };
+    const move = (step) => {
+      if (at + step >= 0 && at + step < seq.length) goTo(at + step);
+    };
+
+    // Post a change; null if it didn't save (the reason is shown).
+    async function send(url, body) {
+      let reason = "Check that the journal is still running, then try again.";
+      try {
+        const response = await fetch(url, { method: "POST", body });
+        const reply = await response.json();
+        if (response.ok) return reply;
+        reason = reply.error || reason;
+      } catch (_) { /* shown below */ }
+      window.alert(`That change couldn't be saved. ${reason}`);
+      return null;
+    }
+    const change = async (path, fields) => {
+      const id = seq[at].id;
+      const body = new FormData();
+      Object.entries(fields).forEach(([k, v]) => body.append(k, v));
+      const reply = await send(`/works/${work}/images/${id}${path}`, body);
+      if (!reply) { show(); return false; }   // put the switches back as they were
+      images[id] = reply.image;
+      workCws = reply.work_cws;
+      const starredChanged = reply.highlights.length !== highlights.length;
+      highlights = reply.highlights.map(String);
+      if (starredChanged) drawStrip();
+      paintAll();
+      if (viewer.open && seq[at].id === id) show();
+      return true;
+    };
+
+    document.addEventListener("click", (e) => {
+      const shot = e.target.closest("[data-shot], [data-highlight]");
+      if (!shot) return;
+      if (shot.dataset.shot) {
+        const list = Array.from(document.querySelectorAll(".feed [data-shot]"))
+          .map((el) => ({ id: el.dataset.shot, entry: el.dataset.entry }));
+        open(list, Array.from(document.querySelectorAll(".feed [data-shot]")).indexOf(shot));
+      } else {
+        open(highlights.map((id) => ({ id, entry: null })), highlights.indexOf(shot.dataset.highlight));
+      }
+    });
+    part("prev").addEventListener("click", () => move(-1));
+    part("next").addEventListener("click", () => move(1));
+    part("close").addEventListener("click", () => viewer.close());
+    part("picture").addEventListener("click", () => {
+      if (!veiled(images[seq[at].id])) return;
+      revealed = !revealed;
+      show();
+    });
+    // Clicking the dark space around the image closes the viewer.
+    viewer.addEventListener("click", (e) => {
+      if (e.target.matches(".viewer-stage, .viewer-figure")) viewer.close();
+    });
+    let typingEscape = false;   // Escape that only closes tag suggestions shouldn't close the viewer
+    viewer.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") typingEscape = !!viewer.querySelector(".tag-suggest:not([hidden])");
+      if (e.target.matches("input, textarea")) return;
+      if (e.key === "ArrowLeft") { e.preventDefault(); move(-1); }
+      if (e.key === "ArrowRight") { e.preventDefault(); move(1); }
+    }, true);
+    viewer.addEventListener("cancel", (e) => {
+      if (typingEscape) e.preventDefault();
+      typingEscape = false;
+    });
+    viewer.addEventListener("close", () => { keepCaption(); part("img").removeAttribute("src"); });
+
+    part("star").addEventListener("click", () => change("", { starred: images[seq[at].id].starred ? "0" : "1" }));
+    viewer.querySelectorAll("[data-viewer-flag]").forEach((box) => {
+      box.addEventListener("change", () => change("", { [box.dataset.viewerFlag]: box.checked ? "1" : "0" }));
+    });
+    viewer.querySelector("[data-caption-form]").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const caption = e.target.querySelector('[name="caption_md"]');
+      const status = viewer.querySelector("[data-caption-status]");
+      status.textContent = "Saving…";
+      caption.blur();
+      status.textContent = (await change("", { caption_md: caption.value })) ? "Saved." : "";
+    });
+    // A content warning the work doesn't have yet: offer to add it to the work too. The work's Tags box
+    // is swapped for the updated one, as when adding a tag there.
+    const offerToWork = async (before) => {
+      const id = seq[at].id;
+      const added = images[id].tags.filter((t) => t.is_cw && !before.has(t.id) && !workCws.some((w) => w.id === t.id));
+      for (const t of added) {
+        if (!window.confirm(`${t.name} isn't on this work. Add it to the work too?`)) continue;
+        const body = new FormData();
+        body.append("name", t.name);
+        try {
+          const response = await fetch(`/works/${work}/tags`, { method: "POST", body, headers: { "X-Partial": "1" } });
+          if (!response.ok) throw new Error();
+          document.getElementById("tags").outerHTML = await response.text();
+          workCws.push({ id: t.id, name: t.name, color: t.color });
+          if (seq[at].id === id) show();
+        } catch (_) {
+          window.alert(`${t.name} couldn't be added to the work. Add it from the work's Tags box instead.`);
+        }
+      }
+    };
+    const addTag = async (fields) => {
+      const before = new Set(images[seq[at].id].tags.map((t) => t.id));
+      if (await change("/tags", fields)) await offerToWork(before);
+    };
+    viewer.querySelectorAll("[data-image-tag-form]").forEach((form) => {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const input = form.querySelector("[data-tag-input]");
+        const name = input.value.trim();
+        input.value = "";
+        if (name) await addTag(form.hasAttribute("data-cw-only") ? { name, cw: "1" } : { name });
+        input.focus();
+      });
+    });
+    part("tags").addEventListener("click", (e) => {
+      const remove = e.target.closest("[data-remove-tag]");
+      if (remove) change(`/tags/${remove.dataset.removeTag}/remove`, {});
+    });
+    part("cws").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-cw-toggle]");
+      if (!chip) return;
+      if (chip.getAttribute("aria-pressed") === "true") change(`/tags/${chip.dataset.cwToggle}/remove`, {});
+      else addTag({ name: chip.textContent, cw: "1" });
+    });
+
+    paintAll();
+    drawStrip();
   }
 })();

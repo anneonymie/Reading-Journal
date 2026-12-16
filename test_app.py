@@ -418,6 +418,124 @@ def test_post_entry_with_images_and_progress():
     page = a.client.get(f"/works/{wid}").get_data(as_text=True)
     assert "<strong>one</strong>" in page and "Ch 1" in page
 
+def image_json(r):
+    assert r.status_code == 200, (r.status_code, r.get_data(as_text=True)[:500])
+    return r.get_json()
+
+def test_image_viewer_edits_caption_tags_and_switches():
+    a = App()
+    wid = a.add_work()
+    a.post_entry(wid, body="look", images=[(png(), "a.png"), (png((0, 0, 255)), "b.png")])
+    one_id, two_id = [r[0] for r in a.db_rows("SELECT image_id FROM journal_entry_image ORDER BY position")]
+    page = a.client.get(f"/works/{wid}").get_data(as_text=True)
+    assert f'data-shot="{one_id}"' in page and 'id="image-data"' in page and "data-viewer" in page
+    assert 'target="_blank"' not in page   # images open in the viewer
+    url = f"/works/{wid}/images/{one_id}"
+    got = image_json(a.client.post(url, data={"caption_md": "  so **pretty**  "}))
+    assert got["image"]["caption_md"] == "so **pretty**" and "<strong>pretty</strong>" in got["image"]["caption_html"]
+    got = image_json(a.client.post(url, data={"caption_md": "<script>x</script>"}))
+    assert "<script>" not in got["image"]["caption_html"]   # raw HTML is shown as text
+    got = image_json(a.client.post(url, data={"spoiler": "1"}))
+    assert got["image"]["spoiler"] and not got["image"]["blur"]
+    got = image_json(a.client.post(f"{url}/tags", data={"name": "Childhood"}))   # a new tag, uncategorized
+    tag_id = a.one("SELECT id FROM tag WHERE name = 'Childhood'")
+    assert [t["id"] for t in got["image"]["tags"]] == [tag_id] and a.one("SELECT category_id FROM tag WHERE id = ?", (tag_id,)) is None
+    suggestions = a.client.get(f"/tags/suggest?q=Childhood&image={one_id}").get_json()
+    assert suggestions[0]["on_work"]
+    got = image_json(a.client.post(f"{url}/tags/{tag_id}/remove"))
+    assert got["image"]["tags"] == []
+    # An image from another work's journal can't be edited from this one.
+    other = a.add_work(title="Other")
+    assert a.client.post(f"/works/{other}/images/{one_id}", data={"spoiler": "0"}).status_code == 404
+    assert a.one("SELECT spoiler FROM image WHERE id = ?", (one_id,)) == 1
+
+def test_starring_adds_to_highlights_in_order():
+    a = App()
+    wid = a.add_work()
+    a.post_entry(wid, images=[(png(), "a.png"), (png((0, 0, 255)), "b.png")])
+    one_id, two_id = [r[0] for r in a.db_rows("SELECT image_id FROM journal_entry_image ORDER BY position")]
+    assert image_json(a.client.post(f"/works/{wid}/images/{two_id}", data={"starred": "1"}))["highlights"] == [two_id]
+    got = image_json(a.client.post(f"/works/{wid}/images/{one_id}", data={"starred": "1"}))
+    assert got["highlights"] == [two_id, one_id] and got["image"]["starred"]   # new ones go at the end
+    r = a.client.post(f"/works/{wid}/highlights/order", data={"image": [str(one_id), str(two_id)]})
+    assert image_json(r)["highlights"] == [one_id, two_id]
+    page = a.client.get(f"/works/{wid}").get_data(as_text=True)
+    assert "data-highlights-strip" in page and 'data-highlights hidden' not in page
+    assert image_json(a.client.post(f"/works/{wid}/images/{one_id}", data={"starred": "0"}))["highlights"] == [two_id]
+    # Deleting the entry takes its images out of Highlights.
+    eid = a.one("SELECT id FROM journal_entry WHERE kind = 'note'")
+    a.client.post(f"/entries/{eid}/delete")
+    assert a.one("SELECT COUNT(*) FROM work_gallery") == 0
+
+def test_safe_mode_toggle():
+    a = App()
+    page = a.client.get("/").get_data(as_text=True)
+    assert 'title="Toggle safe mode"' in page and 'aria-pressed="false"' in page and "🔓" in page
+    with a.client.post("/safe-mode", data={"back": "/tags?x=1"}, follow_redirects=True) as r:
+        body = r.get_data(as_text=True)
+        assert r.request.path == "/tags" and "Safe mode is now on." in body and "🔒" in body
+    assert a.one("SELECT value FROM app_setting WHERE key = 'safe_mode'") == "1"
+    with a.client.post("/safe-mode", data={"back": "//elsewhere.example"}, follow_redirects=True) as r:
+        assert r.request.path == "/" and "Safe mode is now off." in r.get_data(as_text=True)   # only back to a journal page
+    assert a.one("SELECT value FROM app_setting WHERE key = 'safe_mode'") == "0"
+
+def test_image_cw_box_and_work_cws():
+    a = App()
+    wid = a.add_work()
+    a.post_entry(wid, images=[(png(), "a.png")])
+    iid = a.one("SELECT image_id FROM journal_entry_image")
+    vid = a.one("SELECT id FROM tag WHERE name = 'Violence'")
+    a.client.post(f"/works/{wid}/tags", data={"name": "Violence"})
+    url = f"/works/{wid}/images/{iid}/tags"
+    page = a.client.get(f"/works/{wid}").get_data(as_text=True)
+    assert '"work_cws": [{"color"' in page and 'class="shot veiled"' not in page   # the work's CW doesn't blur it
+    # The CW box finds content warnings only, and won't add or create anything else.
+    names = [s["name"] for s in a.client.get(f"/tags/suggest?q=e&cw=1&image={iid}").get_json()]
+    assert names and all(a.one("SELECT 1 FROM tag_cw cw JOIN tag t ON t.id = cw.tag_id WHERE t.name = ?", (n,)) for n in names)
+    r = a.client.post(url, data={"name": "Childhood Friends", "cw": "1"})
+    assert r.status_code == 400 and "isn't a content warning" in r.get_json()["error"]
+    r = a.client.post(url, data={"name": "Brand New", "cw": "1"})
+    assert r.status_code == 400 and a.one("SELECT COUNT(*) FROM tag WHERE name = 'Brand New'") == 0
+    got = image_json(a.client.post(url, data={"name": "Violence", "cw": "1"}))
+    assert got["image"]["blur"] and [t["name"] for t in got["work_cws"]] == ["Violence"]
+    assert 'class="shot veiled"' in a.client.get(f"/works/{wid}").get_data(as_text=True)
+    assert not image_json(a.client.post(f"{url}/{vid}/remove"))["image"]["blur"]
+
+def test_safe_mode_blurs_images_by_their_works_cw():
+    a = App()
+    wid = a.add_work()
+    a.post_entry(wid, images=[(png(), "a.png")])
+    iid = a.one("SELECT image_id FROM journal_entry_image")
+    page = lambda: a.client.get(f"/works/{wid}").get_data(as_text=True)
+    a.client.post(f"/works/{wid}/tags", data={"name": "Violence"})   # a default CW, set to blur
+    assert 'class="shot veiled"' not in page()
+    got = image_json(a.client.post(f"/works/{wid}/images/{iid}", data={"spoiler": "0"}))["image"]
+    assert not got["inherited"]   # no blur override to offer while safe mode is off
+    a.client.post("/safe-mode", data={"back": "/"})
+    assert 'class="shot veiled"' in page()
+    got = image_json(a.client.post(f"/works/{wid}/images/{iid}", data={"blur_override": "1"}))["image"]
+    assert got["inherited"] and not got["blur"] and got["cw_tags"] == ["Violence"]
+    assert 'class="shot veiled"' not in page()
+    a.client.post(f"/works/{wid}/images/{iid}", data={"spoiler": "1"})
+    assert 'class="shot veiled"' in page()   # spoilered
+
+def test_edit_tag_blur_switch():
+    a = App()
+    vid = a.one("SELECT id FROM tag WHERE name = 'Violence'")
+    form = {"name": "Violence", "category": "", "cw": "1", "cw_blur_sent": "1"}
+    a.client.post(f"/tags/{vid}", data=form)
+    assert a.one("SELECT blur FROM cw_setting WHERE tag_id = ?", (vid,)) == 0
+    a.client.post(f"/tags/{vid}", data=dict(form, cw_blur="1"))
+    assert a.one("SELECT blur FROM cw_setting WHERE tag_id = ?", (vid,)) == 1
+    page = a.client.get(f"/tags/{vid}").get_data(as_text=True)
+    assert 'name="cw_blur"' in page and "Blur images with this content warning" in page
+    # A tag pop-up on a work doesn't send Blur, so it leaves the setting alone.
+    a.client.post(f"/tags/{vid}", data=form)
+    wid = a.add_work()
+    a.client.post(f"/works/{wid}/tags", data={"name": "Violence"})
+    a.client.post(f"/works/{wid}/tags/{vid}", data={"category": "", "cw": "1"})
+    assert a.one("SELECT blur FROM cw_setting WHERE tag_id = ?", (vid,)) == 0
+
 def test_same_image_stored_once():
     a = App()
     wid = a.add_work()
@@ -1986,6 +2104,51 @@ def test_upgrade_from_v10_journal_tracks_progress_changes():
     finally:
         conn.close()
         new_conn.close()
+
+def test_upgrade_from_v11_journal_adds_image_captions_and_inherited_cws():
+    def old_data(conn):
+        conn.execute("INSERT INTO work(id, title, format_code) VALUES (1, 'One', 'manga'), (2, 'Two', 'manga')")
+        conn.execute("INSERT INTO image(id, file_path, sha256, mime_type) VALUES (1, 'images/a.png', 'a', 'image/png')")
+        conn.execute("INSERT INTO journal_entry(id, work_id, body_md) VALUES (1, 1, 'x')")
+        conn.execute("INSERT INTO journal_entry_image(entry_id, image_id) VALUES (1, 1)")
+        conn.execute("INSERT INTO work_gallery(work_id, image_id, caption_md) VALUES (1, 1, 'old'), (2, 1, NULL)")
+        conn.execute("INSERT INTO work_tag(work_id, tag_id) SELECT 1, id FROM tag WHERE name = 'Violence'")
+    a = App(old_schema="schema_v11.sql", before=old_data)
+    assert a.one("PRAGMA user_version") == V and len(backups(a)) == 1
+    assert list(map(tuple, a.db_rows("SELECT work_id FROM work_gallery"))) == [(1,)]   # work 2's journal never had it
+    assert list(map(tuple, a.db_rows("SELECT caption_md, spoiler, blur_override FROM image"))) == [(None, 0, 0)]
+    assert a.db_rows("SELECT * FROM image_cw") == []   # safe mode is off, so work 1's CW doesn't blur it
+    objects = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2"
+    columns = "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?)"
+    sql = "SELECT sql FROM sqlite_master WHERE name = ?"
+    squash = lambda text: re.sub(r"\s+", "", re.sub(r"--[^\n]*", "", text))
+    fresh = App()
+    conn, new_conn = a.db(), fresh.db()
+    try:
+        assert conn.execute(objects).fetchall() == new_conn.execute(objects).fetchall()
+        for table in ("image", "work_gallery"):
+            assert conn.execute(columns, (table,)).fetchall() == new_conn.execute(columns, (table,)).fetchall()
+        for name in ("image_cw", "journal_image_removed", "journal_entry_highlights_deleted"):
+            assert squash(conn.execute(sql, (name,)).fetchone()[0]) == squash(new_conn.execute(sql, (name,)).fetchone()[0]), name
+    finally:
+        conn.close()
+        new_conn.close()
+
+def test_upgrade_from_v12_journal_blurs_images_by_own_cws_only():
+    def old_data(conn):
+        conn.execute("INSERT INTO work(id, title, format_code) VALUES (1, 'One', 'manga')")
+        conn.execute("INSERT INTO image(id, file_path, sha256, mime_type) VALUES (1, 'images/a.png', 'a', 'image/png')")
+        conn.execute("INSERT INTO journal_entry(id, work_id, body_md) VALUES (1, 1, 'x')")
+        conn.execute("INSERT INTO journal_entry_image(entry_id, image_id) VALUES (1, 1)")
+        conn.execute("INSERT INTO work_tag(work_id, tag_id) SELECT 1, id FROM tag WHERE name = 'Violence'")
+        assert conn.execute("SELECT blur FROM image_cw").fetchone()[0] == 1   # level 12: inherited
+    a = App(old_schema="schema_v12.sql", before=old_data)
+    assert a.one("PRAGMA user_version") == V and len(backups(a)) == 1
+    assert a.db_rows("SELECT * FROM image_cw") == []
+    sql = "SELECT sql FROM sqlite_master WHERE name = 'image_cw'"
+    squash = lambda text: re.sub(r"\s+", "", re.sub(r"--[^\n]*", "", text))
+    fresh = App()
+    assert squash(a.one(sql)) == squash(fresh.one(sql))
 
 def test_starter_tags_in_new_journal():
     a = App()

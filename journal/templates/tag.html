@@ -49,6 +49,10 @@
         {% if tag.cw_from %}<p class="hint">It's already a content warning through {{ tag.cw_from }} 🔗. Tick this to keep it one if that link is turned off.</p>{% endif %}
         <label class="check cw-link-check"><input type="checkbox" name="cw_link" value="1" {% if tag.cw_link %}checked{% endif %} data-cw-link-box>
           🔗 Link: every sub-tag is a content warning too</label>
+        <input type="hidden" name="cw_blur_sent" value="1">
+        <label class="check cw-link-check"><input type="checkbox" name="cw_blur" value="1" {% if tag.own_blur %}checked{% endif %} data-cw-link-box
+               data-off-title="Only a content warning can blur images."> Blur images with this content warning</label>
+        {% if tag.cw_from and not tag.own_cw %}<p class="hint">Until it's a content warning of its own, it blurs images only if {{ tag.cw_from }} does.</p>{% endif %}
       </div>
       <div class="field repeat tag-aliases" data-repeat="+ Add another alias">
         <span>Aliases</span>

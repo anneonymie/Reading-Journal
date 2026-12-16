@@ -14,7 +14,7 @@ STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags.csv"
 STARTER_CATEGORIES_PATH = Path(__file__).resolve().parent / "starter_categories.csv"
 # The starter tags as they were in 0.6.0, for the upgrades that load them. Never edit it.
 UPGRADE_STARTER_TAGS_PATH = Path(__file__).resolve().parent / "starter_tags_for_upgrades.json"
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 13
 MIN_SQLITE = (3, 43, 0)
 
 
@@ -197,6 +197,87 @@ def _v10_to_v11(conn):
                     END""")
 
 
+def _v11_to_v12(conn):
+    # Images get a caption, a spoiler switch and a blur override; they inherit their work's CWs.
+    # Captions belonged to a highlight before and were never used, so that column goes.
+    conn.execute("ALTER TABLE image ADD COLUMN caption_md TEXT")
+    conn.execute("ALTER TABLE image ADD COLUMN spoiler INTEGER NOT NULL DEFAULT 0 CHECK (spoiler IN (0,1))")
+    conn.execute("ALTER TABLE image ADD COLUMN blur_override INTEGER NOT NULL DEFAULT 0 CHECK (blur_override IN (0,1))")
+    conn.execute("ALTER TABLE work_gallery DROP COLUMN caption_md")
+    # A highlight whose image is no longer in that work's journal goes.
+    conn.execute("""DELETE FROM work_gallery WHERE NOT EXISTS (
+                        SELECT 1 FROM journal_entry_image ji JOIN journal_entry e ON e.id = ji.entry_id
+                        WHERE ji.image_id = work_gallery.image_id AND e.work_id = work_gallery.work_id)""")
+    conn.execute("""CREATE TRIGGER journal_image_removed
+                    AFTER DELETE ON journal_entry_image
+                    BEGIN
+                        DELETE FROM work_gallery
+                        WHERE image_id = OLD.image_id
+                          AND work_id = (SELECT work_id FROM journal_entry WHERE id = OLD.entry_id)
+                          AND NOT EXISTS (SELECT 1 FROM journal_entry_image ji JOIN journal_entry e ON e.id = ji.entry_id
+                                          WHERE ji.image_id = OLD.image_id AND e.work_id = work_gallery.work_id);
+                    END""")
+    conn.execute("""CREATE TRIGGER journal_entry_highlights_deleted
+                    BEFORE DELETE ON journal_entry
+                    BEGIN
+                        DELETE FROM work_gallery
+                        WHERE work_id = OLD.work_id
+                          AND image_id IN (SELECT image_id FROM journal_entry_image WHERE entry_id = OLD.id)
+                          AND NOT EXISTS (SELECT 1 FROM journal_entry_image ji JOIN journal_entry e ON e.id = ji.entry_id
+                                          WHERE ji.image_id = work_gallery.image_id AND e.work_id = OLD.work_id
+                                            AND e.id <> OLD.id);
+                    END""")
+    conn.execute("DROP VIEW image_cw")
+    conn.execute("""CREATE VIEW image_cw AS
+                    WITH cws(image_id, blur, badge, name) AS (
+                        SELECT it.image_id, cw.blur, cw.badge, t.name
+                        FROM image_tag it
+                        JOIN tag_cw cw ON cw.tag_id = it.tag_id
+                        JOIN tag t     ON t.id = it.tag_id
+                        UNION ALL
+                        SELECT ji.image_id, CASE WHEN i.blur_override = 1 THEN 0 ELSE cw.blur END, cw.badge, t.name
+                        FROM journal_entry_image ji
+                        JOIN image i         ON i.id = ji.image_id
+                        JOIN journal_entry e ON e.id = ji.entry_id
+                        JOIN work_tag wt     ON wt.work_id = e.work_id
+                        JOIN tag_cw cw       ON cw.tag_id = wt.tag_id
+                        JOIN tag t           ON t.id = wt.tag_id
+                    )
+                    SELECT image_id,
+                           MAX(blur)  AS blur,
+                           MAX(badge) AS badge,
+                           group_concat(DISTINCT name) AS cw_tags
+                    FROM cws
+                    GROUP BY image_id""")
+
+
+def _v12_to_v13(conn):
+    # Images are blurred by their own CW tags only; their work's CWs count only while safe mode is on.
+    conn.execute("DROP VIEW image_cw")
+    conn.execute("""CREATE VIEW image_cw AS
+                    WITH cws(image_id, blur, badge, name) AS (
+                        SELECT it.image_id, cw.blur, cw.badge, t.name
+                        FROM image_tag it
+                        JOIN tag_cw cw ON cw.tag_id = it.tag_id
+                        JOIN tag t     ON t.id = it.tag_id
+                        UNION ALL
+                        SELECT ji.image_id, CASE WHEN i.blur_override = 1 THEN 0 ELSE cw.blur END, cw.badge, t.name
+                        FROM journal_entry_image ji
+                        JOIN image i         ON i.id = ji.image_id
+                        JOIN journal_entry e ON e.id = ji.entry_id
+                        JOIN work_tag wt     ON wt.work_id = e.work_id
+                        JOIN tag_cw cw       ON cw.tag_id = wt.tag_id
+                        JOIN tag t           ON t.id = wt.tag_id
+                        WHERE EXISTS (SELECT 1 FROM app_setting WHERE key = 'safe_mode' AND value = '1')
+                    )
+                    SELECT image_id,
+                           MAX(blur)  AS blur,
+                           MAX(badge) AS badge,
+                           group_concat(DISTINCT name) AS cw_tags
+                    FROM cws
+                    GROUP BY image_id""")
+
+
 # General is the base every journal gets; the others are add-ons, each bringing its own tags.
 STARTER_PACKS = ("General", "18+ Romance", "BL", "GL")
 TAG_COLUMNS = ["Pack", "Category", "Tag", "Parent", "CW", "Aliases", "Aliases not shown on works", "Description", "Sources"]
@@ -295,7 +376,7 @@ def add_starter_tags(conn, categories, tags):
 # conn.executescript(), which commits part-way through.
 # old_schemas/ keeps each earlier schema.sql so tests can upgrade a real old database.
 MIGRATIONS = {2: _v2_to_v3, 3: _v3_to_v4, 4: _v4_to_v5, 5: _v5_to_v6, 6: _v6_to_v7, 7: _v7_to_v8, 8: _v8_to_v9, 9: _v9_to_v10,
-              10: _v10_to_v11}
+              10: _v10_to_v11, 11: _v11_to_v12, 12: _v12_to_v13}
 
 
 class SetupError(RuntimeError):
